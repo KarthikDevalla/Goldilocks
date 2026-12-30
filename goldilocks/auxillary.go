@@ -27,7 +27,9 @@ into every node, and it needs passwordless sudo there):
   goldilocks kill-nodes <mesh> <ssh-user> <node1,node2,...>
       Never below 3 nodes: to replace a node, add the new one first. Updates .gold.
       Nodes that do not answer are skipped and reported.
-  goldilocks cluster-status <mesh> <ssh-user>
+  goldilocks cluster-status <mesh> <ssh-user> [--watch] [--interval 5s]
+      A tree of the mesh and its nodes. --watch keeps it live until Ctrl-C.
+      Exit code 0 when healthy, 1 otherwise.
   goldilocks cluster-decimate <mesh> <ssh-user> [--force]
 
 Vaults:
@@ -62,7 +64,7 @@ Other:
   goldilocks version
 
 Run on the server nodes by goldilocks itself (not for direct use):
-  thread-genesis, import-key, nats-auth, tls-request, node-health, peer-remove
+  thread-genesis, import-key, nats-setup, tls-request, node-health, peer-remove
 `)
 }
 
@@ -146,42 +148,8 @@ func resolveSSHTarget(node Node) string {
 	return node.User + "@" + node.Host
 }
 
-func healthStatus(healthy bool) string {
-	if healthy {
-		return "HEALTHY"
-	}
-	return "UNHEALTHY"
-}
-
 func vaultBucketName(mesh, vault string) string {
 	return fmt.Sprintf("%s_%s", mesh, vault)
-}
-
-func nodeHealthError(health NodeHealth) string {
-	if health.Error == "" {
-		return ""
-	}
-	return fmt.Sprintf("  Error: %s\n", health.Error)
-}
-
-func formatNodeHealth(health NodeHealth, expectedPeers int) string {
-	return fmt.Sprintf(
-		"Node: %s\n"+
-			"  Status:       %s\n"+
-			"  Server ID:    %s\n"+
-			"  NATS:         %s\n"+
-			"  JetStream:    %s\n"+
-			"  Routes:       %s\n"+
-			"  Peers:        %d/%d\n",
-		health.Host,
-		healthStatus(health.Healthy),
-		health.ServerID,
-		healthStatus(health.NATSHealthy),
-		healthStatus(health.JetstreamHealthy),
-		healthStatus(health.RoutesHealthy),
-		len(health.ConnectedServerIDS),
-		expectedPeers,
-	) + nodeHealthError(health)
 }
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

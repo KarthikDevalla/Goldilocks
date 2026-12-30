@@ -352,7 +352,6 @@ func serveAgent(nc *nats.Conn, js jetstream.JetStream, mesh string, keys *master
 	}
 
 	for op, spec := range ops {
-		op, spec := op, spec // each subscription needs its own copy (pre-Go 1.22 loop semantics)
 		_, err := nc.QueueSubscribe(workerSubject(mesh, op), workerQueue, func(m *nats.Msg) {
 			var rk struct {
 				ReplyKey []byte `json:"reply_key"`

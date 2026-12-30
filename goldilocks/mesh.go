@@ -2,12 +2,10 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"goldilocks/durable"
 	"goldilocks/iam"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -27,38 +25,11 @@ type GoldilocksConfig struct {
 	INJECT  InjectMap `yaml:"INJECT"`
 }
 
-type NodeHealth struct {
-	Host               string
-	ServerID           string
-	Healthy            bool
-	NATSHealthy        bool
-	JetstreamHealthy   bool
-	RoutesHealthy      bool
-	ConnectedServerIDS []string
-	ConfigLoadTime     time.Time // when NATS last (re)loaded its config
-	Error              string
-}
-
 const (
 	natsInstallPath = "/usr/local/bin/nats-server"
-	natsStoreDir    = "/var/lib/nats/jetstream"
+	natsStoreDir    = natsStateDir + "/jetstream"
 	natsConfFile    = "/etc/nats/nats.conf"
-	natsServicePath = "/etc/systemd/system/nats.service"
 )
-
-const natsServiceUnit = `[Unit]
-Description=NATS Server
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/nats-server -c /etc/nats/nats.conf
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-`
 
 func validateClusterInput(meshName string, nodes []Node) error {
 	if meshName == "" {
@@ -88,15 +59,7 @@ func validateClusterInput(meshName string, nodes []Node) error {
 func checkSSH(node Node) error { return remote(node, "SSH connection", "true") }
 
 func createNatsDirectories(node Node) error {
-	return remote(node, "Creating the NATS directories", "sudo mkdir -p /etc/nats /var/log/nats "+natsStoreDir)
-}
-
-func deployNatsService(node Node) error {
-	return writeRemoteFile(node, natsServicePath, "0644", []byte(natsServiceUnit))
-}
-
-func configureNatsService(node Node) error {
-	return remote(node, "Enabling NATS", "sudo systemctl daemon-reload && sudo systemctl enable nats")
+	return remote(node, "Creating the NATS config directory", "sudo mkdir -p /etc/nats")
 }
 
 func deployConfig(node Node, conf string) error {
@@ -112,7 +75,7 @@ func stopNatsServer(node Node) error {
 }
 
 func wipeNatsData(node Node) error {
-	return remote(node, "Removing the JetStream data", "sudo rm -rf "+natsStoreDir)
+	return remote(node, "Removing the JetStream data", "sudo rm -rf "+natsStateDir)
 }
 
 // removeNatsService disables NATS and removes its unit and config, so the
@@ -155,8 +118,9 @@ func installNats(node Node) error {
 	return remote(node, "Checking the NATS binary", natsInstallPath+" --version")
 }
 
-// provisionNode installs NATS and its service. Safe to run again on a node
-// that is already provisioned.
+// provisionNode installs the NATS binary and its config folder. Safe to run
+// again. The service, its user and its permissions are set up by
+// 'nats-setup' on every deploy (deployMesh).
 func provisionNode(node Node) error {
 	if err := checkSSH(node); err != nil {
 		return err
@@ -167,13 +131,7 @@ func provisionNode(node Node) error {
 	if err := installNats(node); err != nil {
 		return fmt.Errorf("Failed installing NATS on '%s': %w", node.Host, err)
 	}
-	if err := createNatsDirectories(node); err != nil {
-		return err
-	}
-	if err := deployNatsService(node); err != nil {
-		return err
-	}
-	return configureNatsService(node)
+	return createNatsDirectories(node)
 }
 
 func generateNatsConf(meshName string, currentNode Node, allNodes []Node) string {
@@ -332,7 +290,7 @@ func deployMesh(meshName string, nodes, start []Node) error {
 		}
 		health := fetchNodeHealth(node)
 		if !health.NATSHealthy {
-			return fmt.Errorf("NATS is not running on '%s' (%s). Start it, or remove the node with kill-nodes first", node.Host, health.Error)
+			return fmt.Errorf("NATS is not running on '%s' (%s). Start it, or remove the node with kill-nodes first", node.Host, health.natsDownReason())
 		}
 		loadedAt[node.Host] = health.ConfigLoadTime
 	}
@@ -341,8 +299,8 @@ func deployMesh(meshName string, nodes, start []Node) error {
 		if err := deployConfig(node, generateNatsConf(meshName, node, nodes)); err != nil {
 			return fmt.Errorf("Goldilocks config deployment failed on %s: %w", node.Host, err)
 		}
-		if out, err := runSSH(node, fmt.Sprintf("sudo %s nats-auth %s", goldilocksInstallPath, meshName), nil); err != nil {
-			return fmt.Errorf("Cannot set NATS permissions on '%s': %s", node.Host, out)
+		if out, err := runSSH(node, fmt.Sprintf("sudo %s nats-setup %s", goldilocksInstallPath, meshName), nil); err != nil {
+			return fmt.Errorf("Cannot set up NATS on '%s': %s", node.Host, out)
 		}
 	}
 
@@ -692,121 +650,4 @@ func activateNodes(meshName string, nodes []Node, masterKey []byte, version uint
 		}
 	}
 	return nil
-}
-
-// ---- Health ----
-
-func getMonitoringEndpoint(client http.Client, url string, target interface{}) error {
-	resp, err := client.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Error when reaching the URL: '%s': %v", url, resp.StatusCode)
-	}
-	return json.NewDecoder(resp.Body).Decode(target)
-}
-
-func getNodeHealth(host string) NodeHealth {
-	result := NodeHealth{Host: host}
-	baseURL := fmt.Sprintf("http://%s:8222", host)
-	client := http.Client{Timeout: 5 * time.Second}
-
-	var varz struct {
-		ServerID       string    `json:"server_id"`
-		ConfigLoadTime time.Time `json:"config_load_time"`
-	}
-	if err := getMonitoringEndpoint(client, baseURL+"/varz", &varz); err != nil {
-		result.Error = fmt.Sprintf("NATS health check failed: %v", err)
-		return result
-	}
-	result.ServerID = varz.ServerID
-	result.ConfigLoadTime = varz.ConfigLoadTime
-	result.NATSHealthy = true
-
-	var routez struct {
-		Routes []struct {
-			RemoteID string `json:"remote_id"`
-		} `json:"routes"`
-	}
-	if err := getMonitoringEndpoint(client, baseURL+"/routez", &routez); err != nil {
-		result.Error = fmt.Sprintf("Routes health check failed: %v", err)
-		return result
-	}
-	// Route pooling opens several routes per peer: count each peer once.
-	connectedServers := make(map[string]struct{})
-	for _, route := range routez.Routes {
-		connectedServers[route.RemoteID] = struct{}{}
-	}
-	for serverID := range connectedServers {
-		result.ConnectedServerIDS = append(result.ConnectedServerIDS, serverID)
-	}
-	result.RoutesHealthy = true
-
-	var jetz map[string]interface{}
-	if err := getMonitoringEndpoint(client, baseURL+"/jsz", &jetz); err != nil {
-		result.Error = fmt.Sprintf("Jetstream health check failed: %v", err)
-		return result
-	}
-	result.JetstreamHealthy = true
-
-	result.Healthy = result.NATSHealthy && result.JetstreamHealthy && result.RoutesHealthy
-	return result
-}
-
-func localNodeHealthJSON() string {
-	data, _ := json.Marshal(getNodeHealth("127.0.0.1"))
-	return string(data)
-}
-
-func fetchNodeHealth(node Node) NodeHealth {
-	out, err := sshOutput(node, goldilocksInstallPath+" node-health")
-	if err != nil {
-		return NodeHealth{Host: node.Host, Error: "Cannot get health over SSH: " + err.Error()}
-	}
-	var health NodeHealth
-	if err := json.Unmarshal(out, &health); err != nil {
-		return NodeHealth{Host: node.Host, Error: "Invalid health report: " + err.Error()}
-	}
-	health.Host = node.Host
-	return health
-}
-
-func invokeClusterHealth(meshName, sshUser string) (string, error) {
-	config, err := loadGoldConfig(".gold")
-	if err != nil {
-		return "", fmt.Errorf("Couldn't load the .gold file: %w", err)
-	}
-	if config.Cluster != meshName {
-		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', invoked for '%s'", config.Cluster, meshName)
-	}
-
-	results := make([]NodeHealth, 0, len(config.Nodes))
-	clusterHealthy := true
-	for _, node := range meshNodes(config.Nodes, sshUser) {
-		health := fetchNodeHealth(node)
-		results = append(results, health)
-		if !health.Healthy {
-			clusterHealthy = false
-		}
-	}
-
-	expectedPeers := len(config.Nodes) - 1
-	for i := range results {
-		if len(results[i].ConnectedServerIDS) != expectedPeers {
-			clusterHealthy = false
-			results[i].RoutesHealthy = false
-			results[i].Healthy = false
-		}
-	}
-
-	var output strings.Builder
-	fmt.Fprintf(&output, "Cluster: %s\nStatus: %s\nNodes: %d\n\n", meshName, healthStatus(clusterHealthy), len(results))
-	for _, health := range results {
-		output.WriteString(formatNodeHealth(health, expectedPeers))
-		output.WriteString("\n")
-	}
-	return output.String(), nil
 }

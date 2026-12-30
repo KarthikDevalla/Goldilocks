@@ -54,7 +54,7 @@ const (
 	natsSystemAccount = "SYS"
 )
 
-const natsAuthTemplate = `# Written by 'goldilocks nats-auth' on every deploy. Do not edit.
+const natsAuthTemplate = `# Written by 'goldilocks nats-setup' on every deploy. Do not edit.
 authorization {
 	users = [
 		{
@@ -86,10 +86,9 @@ accounts {
 system_account: "%[5]s"
 `
 
-// ensureNATSAuth runs ON THE NODE ('goldilocks nats-auth'). It keeps the
-// worker and system passwords (creating them the first time) and rewrites
-// auth.conf.
-func ensureNATSAuth(dir, mesh string) error {
+// ensureNATSAuth writes auth.conf, keeping the worker and system passwords
+// (creating them the first time). Called by setupNATS.
+func ensureNATSAuth(dir, mesh string, natsGID int) error {
 	if !meshNamePattern.MatchString(mesh) {
 		return fmt.Errorf("Invalid mesh name '%s'", mesh)
 	}
@@ -107,7 +106,13 @@ func ensureNATSAuth(dir, mesh string) error {
 	conf := fmt.Sprintf(natsAuthTemplate,
 		natsWorkerUser, workerHash, natsVisitorUser, workerSubject(mesh, "*"),
 		natsSystemAccount, natsSystemUser, systemHash)
-	return durable.WriteFile(filepath.Join(dir, natsAuthFileName), []byte(conf), 0o600)
+	path := filepath.Join(dir, natsAuthFileName)
+	if err := durable.WriteFile(path, []byte(conf), 0o640); err != nil {
+		return err
+	}
+	// NATS reads auth.conf as the nats user. The hashes in it are all NATS
+	// ever sees of the passwords: worker.pass and system.pass stay root-only.
+	return os.Chown(path, 0, natsGID)
 }
 
 // passwordHash returns the bcrypt hash of the password stored at path,

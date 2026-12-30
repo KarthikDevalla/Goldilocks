@@ -5,12 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"goldilocks/iam"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
-
-	"goldilocks/iam"
+	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -77,13 +77,19 @@ func main() {
 		}
 
 	case "cluster-status":
-		args := nodeCommandArgs(os.Args[2:], 2, "goldilocks cluster-status <mesh-name> <ssh-user>")
-		resp, err := invokeClusterHealth(args[0], args[1])
+		fs := flag.NewFlagSet("cluster-status", flag.ExitOnError)
+		watch := fs.Bool("watch", false, "Keep the status live, redrawing it until Ctrl-C")
+		interval := fs.Duration("interval", 5*time.Second, "How often --watch redraws, e.g. 2s or 1m")
+		posArgs, err := parseInterspersed(fs, os.Args[2:])
 		if err != nil {
-			fmt.Printf("Cannot fetch the status of mesh '%s': %v\n", args[0], err)
+			fmt.Printf("Error parsing flags: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Println(resp)
+		args := nodeCommandArgs(posArgs, 2, "goldilocks cluster-status <mesh-name> <ssh-user> [--watch] [--interval 5s]")
+		if *interval < time.Second {
+			*interval = time.Second
+		}
+		os.Exit(runClusterStatus(args[0], args[1], *watch, *interval))
 
 	case "cluster-decimate":
 		fs := flag.NewFlagSet("cluster-decimate", flag.ExitOnError)
@@ -282,7 +288,7 @@ func main() {
 		}
 
 		cmd := exec.Command(os.Args[2], os.Args[3:]...)
-		cmd.Env = append(os.Environ(), injected...)
+		cmd.Env = append(childEnv(), injected...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -472,13 +478,13 @@ func main() {
 	case "node-health":
 		fmt.Println(localNodeHealthJSON())
 
-	case "nats-auth": // run on a node (as root) by every deploy, over SSH
+	case "nats-setup": // run on a node (as root) by every deploy, over SSH
 		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks nats-auth <mesh-name>")
+			fmt.Println("Usage: goldilocks nats-setup <mesh-name>")
 			os.Exit(1)
 		}
-		if err := ensureNATSAuth(natsConfDir, os.Args[2]); err != nil {
-			fmt.Fprintf(os.Stderr, "Cannot write the NATS permissions: %v\n", err)
+		if err := setupNATS(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot set up NATS on this node: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -584,4 +590,18 @@ func mustConnectMesh(targetMesh string) (*nats.Conn, *GoldilocksConfig) {
 		os.Exit(1)
 	}
 	return nc, cfg
+}
+
+// childEnv is this process's environment without the goldilocks access
+// token: the app gets the secrets it asked for in INJECT, never the token
+// that could read everything else its user can.
+func childEnv() []string {
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, iam.TokenEnvVar+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
 }

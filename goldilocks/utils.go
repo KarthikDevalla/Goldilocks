@@ -214,7 +214,6 @@ func handleSecretInjection(nc *nats.Conn, ctx context.Context, goldcfg *Goldiloc
 
 	injected := make([]string, len(entries))
 	for i, e := range entries {
-		i, e := i, e // each goroutine gets its own copy (needed before Go 1.22)
 		g.Go(func() error {
 			value, err := workerGet(nc, ctx, goldcfg.Cluster, e.vault, e.key)
 			if err != nil {
