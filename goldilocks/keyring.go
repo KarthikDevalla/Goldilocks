@@ -6,13 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"goldilocks/tpm"
 	"io"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"goldilocks/tpm"
 )
 
 const (
@@ -109,11 +110,41 @@ func runImportKey() (string, error) {
 	return fmt.Sprintf("Master key v%d sealed into this node's TPM", version), nil
 }
 
+// sshCommand is the only place goldilocks starts ssh.
+func sshCommand(node Node, command string) *exec.Cmd {
+	// ConnectTimeout: a dead node fails in 10 s, not the system's TCP timeout.
+	// "--": the target can never be read as an ssh option.
+	return exec.Command("ssh", "-o", "ConnectTimeout=10", "--", resolveSSHTarget(node), command)
+}
+
 func runSSH(node Node, command string, stdin io.Reader) (string, error) {
-	cmd := exec.Command("ssh", resolveSSHTarget(node), command)
+	cmd := sshCommand(node, command)
 	cmd.Stdin = stdin
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// remote runs a command and turns a failure into an error naming the step.
+func remote(node Node, step, command string) error {
+	if out, err := runSSH(node, command, nil); err != nil {
+		return fmt.Errorf("%s on '%s' failed: %s", step, node.Host, out)
+	}
+	return nil
+}
+
+// checkNodeUnused refuses a node that already holds a sealed master key:
+// running cluster-init there would replace the key and strand its secrets.
+func checkNodeUnused(node Node) error {
+	out, err := runSSH(node, "sudo test -e "+tpm.DefaultStateDir+"/current", nil)
+	if err == nil {
+		return fmt.Errorf("Node '%s' already holds a master key, so it belongs to a mesh. "+
+			"If an earlier cluster-init stopped halfway, run 'goldilocks cluster-decimate' and try again", node.Host)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return nil // no key: the node is free
+	}
+	return fmt.Errorf("Cannot check node '%s': %s", node.Host, out)
 }
 
 func checkGoldilocksInstalled(node Node) error {
@@ -142,13 +173,14 @@ func importMasterKeyOnNode(node Node, key []byte, version uint32) error {
 
 func removeWorkerAndKeys(node Node) error {
 	cmds := fmt.Sprintf(`
+set -e
 sudo systemctl disable --now %s 2>/dev/null || true
 sudo rm -f %s
 sudo systemctl daemon-reload
 sudo rm -rf %s
 sudo rm -rf %s
-sudo rm -f %s %s
-`, workerServiceName, workerServicePath, tpm.DefaultStateDir, natsTLSDir, natsAuthFile, workerPassFile)
+sudo rm -f %s %s %s
+`, workerServiceName, workerServicePath, tpm.DefaultStateDir, natsTLSDir, natsAuthFile, workerPassFile, systemPassFile)
 	if out, err := runSSH(node, cmds, nil); err != nil {
 		return fmt.Errorf("Cannot remove the agent and master keys from '%s': %s", node.Host, out)
 	}
@@ -163,17 +195,17 @@ func deployAgentService(node Node, meshName string) error {
 Description=Goldilocks Worker
 After=nats.service
 Wants=nats.service
- 
+
 [Service]
 Type=simple
 ExecStart=%s thread-genesis %s
 Restart=always
 RestartSec=5
- 
+
 # Memory protection for the master keys (the agent also locks itself down)
 LimitCORE=0
 LimitMEMLOCK=infinity
- 
+
 # Sandboxing: the agent only needs the TPM, its sealed keys and the network
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_IPC_LOCK
@@ -189,7 +221,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
- 
+
 [Install]
 WantedBy=multi-user.target
 `, goldilocksInstallPath, meshName)

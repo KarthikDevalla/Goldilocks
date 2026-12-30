@@ -8,8 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go/jetstream"
 	"io"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const dekKeyName = "__DEK"

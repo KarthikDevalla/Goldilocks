@@ -1,11 +1,14 @@
+// Package tpm seals the mesh master key to this node's TPM, so the copy
+// stored on disk cannot be opened on any other machine.
 package tpm
 
 import (
 	"errors"
 	"fmt"
+	"io"
+
 	"github.com/google/go-tpm/legacy/tpm2"
 	"github.com/google/go-tpm/tpmutil/mssim"
-	"io"
 )
 
 const (

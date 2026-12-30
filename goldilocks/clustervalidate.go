@@ -51,7 +51,8 @@ func identityReplicas(nodeCount int) int {
 	return minClusterSize
 }
 
-func nodesAfterAdding(existing []string, add []Node) ([]Node, error) {
+// nodesAfterAdding returns the mesh after add-nodes.
+func nodesAfterAdding(existing, add []Node) ([]Node, error) {
 	if len(existing) == 0 {
 		return nil, errors.New("There is no mesh to join: .gold lists no nodes. Use 'goldilocks cluster-init' to create one")
 	}
@@ -60,9 +61,9 @@ func nodesAfterAdding(existing []string, add []Node) ([]Node, error) {
 	}
 	seen := make(map[string]bool)
 	nodes := make([]Node, 0, len(existing)+len(add))
-	for _, host := range existing {
-		seen[host] = true
-		nodes = append(nodes, Node{Host: host})
+	for _, node := range existing {
+		seen[node.Host] = true
+		nodes = append(nodes, node)
 	}
 	for _, node := range add {
 		if seen[node.Host] {
@@ -71,8 +72,6 @@ func nodesAfterAdding(existing []string, add []Node) ([]Node, error) {
 		seen[node.Host] = true
 		nodes = append(nodes, node)
 	}
-	// Only a mesh created before this rule can be below the minimum; adding
-	// nodes is how it gets back to a safe size, so the result is what counts.
 	if err := checkClusterSize(len(nodes)); err != nil {
 		return nil, err
 	}
@@ -80,10 +79,10 @@ func nodesAfterAdding(existing []string, add []Node) ([]Node, error) {
 }
 
 // nodesAfterRemoving returns the mesh after kill-nodes.
-func nodesAfterRemoving(mesh string, existing []string, remove []Node) ([]Node, error) {
+func nodesAfterRemoving(mesh string, existing, remove []Node) ([]Node, error) {
 	inMesh := make(map[string]bool)
-	for _, host := range existing {
-		inMesh[host] = true
+	for _, node := range existing {
+		inMesh[node.Host] = true
 	}
 	drop := make(map[string]bool)
 	for _, node := range remove {
@@ -93,9 +92,9 @@ func nodesAfterRemoving(mesh string, existing []string, remove []Node) ([]Node, 
 		drop[node.Host] = true
 	}
 	nodes := make([]Node, 0, len(existing))
-	for _, host := range existing {
-		if !drop[host] {
-			nodes = append(nodes, Node{Host: host})
+	for _, node := range existing {
+		if !drop[node.Host] {
+			nodes = append(nodes, node)
 		}
 	}
 	if len(nodes) == 0 {
@@ -107,24 +106,52 @@ func nodesAfterRemoving(mesh string, existing []string, remove []Node) ([]Node, 
 	return nodes, nil
 }
 
-// nodesAfterReplacing returns the mesh after cluster-alter old->new. The new
-// node must already have been added with add-nodes (which gives it its
-// certificate and master key), so the old node is simply dropped; the new
-// node keeps the single place it already has in the list.
-func nodesAfterReplacing(mesh string, existing []string, sw NodeSwitch) ([]Node, error) {
-	if sw.Old == sw.New {
-		return nil, fmt.Errorf("Old and new node are the same: '%s'", sw.Old)
+// Vault size limits. NATS refuses any single message over 1 MB by default,
+// so a secret can never be bigger than that, whatever the vault allows.
+const (
+	maxVaultHistory = 64      // NATS KV keeps at most 64 revisions per key
+	maxVaultSizeMB  = 1 << 20 // 1 TB; also keeps the byte count far from overflowing
+	maxSecretSizeKB = 1024    // 1 MB, the NATS message limit
+)
+
+// newVaultSpec checks the create-vault flags before converting them, so a
+// large value can never wrap around, and builds the spec sent to the worker.
+func newVaultSpec(replicas, history int, maxSizeMB, maxValueKB int64, compression bool) (vaultSpec, error) {
+	if history < 1 || history > maxVaultHistory {
+		return vaultSpec{}, fmt.Errorf("--history must be 1 to %d, got %d", maxVaultHistory, history)
 	}
-	hasOld, hasNew := false, false
-	for _, host := range existing {
-		hasOld = hasOld || host == sw.Old
-		hasNew = hasNew || host == sw.New
+	if maxSizeMB < 1 || maxSizeMB > maxVaultSizeMB {
+		return vaultSpec{}, fmt.Errorf("--maxsize must be 1 to %d MB, got %d", maxVaultSizeMB, maxSizeMB)
 	}
-	if !hasOld {
-		return nil, fmt.Errorf("Couldn't resolve the node '%s' in mesh '%s'", sw.Old, mesh)
+	if maxValueKB < 1 || maxValueKB > maxSecretSizeKB {
+		return vaultSpec{}, fmt.Errorf("--maxvaluesize must be 1 to %d KB (NATS refuses larger messages), got %d", maxSecretSizeKB, maxValueKB)
 	}
-	if !hasNew {
-		return nil, fmt.Errorf("Couldn't resolve the new node '%s'. Add it first with 'goldilocks add-nodes %s %s'", sw.New, mesh, sw.New)
+	spec := vaultSpec{
+		Replicas:     replicas,
+		History:      uint8(history),
+		MaxBytes:     maxSizeMB << 20,
+		MaxValueSize: int32(maxValueKB << 10),
+		Compression:  compression,
 	}
-	return nodesAfterRemoving(mesh, existing, []Node{{Host: sw.Old}})
+	return spec, spec.validate()
+}
+
+// validate is the worker's check of a vault spec: any client can send one.
+func (s vaultSpec) validate() error {
+	if err := validateReplicas(s.Replicas); err != nil {
+		return err
+	}
+	if s.History < 1 || int(s.History) > maxVaultHistory {
+		return fmt.Errorf("History must be 1 to %d revisions, got %d", maxVaultHistory, s.History)
+	}
+	if s.MaxBytes < 1<<20 || s.MaxBytes > maxVaultSizeMB<<20 {
+		return fmt.Errorf("Vault size must be 1 MB to %d MB, got %d bytes", maxVaultSizeMB, s.MaxBytes)
+	}
+	if s.MaxValueSize < 1<<10 || s.MaxValueSize > maxSecretSizeKB<<10 {
+		return fmt.Errorf("Largest secret must be 1 KB to %d KB, got %d bytes", maxSecretSizeKB, s.MaxValueSize)
+	}
+	if int64(s.MaxValueSize) > s.MaxBytes {
+		return errors.New("The largest secret cannot be bigger than the vault")
+	}
+	return nil
 }

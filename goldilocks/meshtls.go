@@ -30,6 +30,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"goldilocks/durable"
 	"io/fs"
 	"math/big"
 	"net"
@@ -280,7 +281,7 @@ func (ca *meshCA) signNodeRequest(csrPEM []byte, host string) ([]byte, error) {
 // sshOutput runs a command on a node and returns only its standard output,
 // so SSH warnings ("Permanently added ...") never mix into PEM or JSON data.
 func sshOutput(node Node, command string) ([]byte, error) {
-	out, err := exec.Command("ssh", resolveSSHTarget(node), command).Output()
+	out, err := sshCommand(node, command).Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
 			return nil, errors.New(strings.TrimSpace(string(exitErr.Stderr)))
@@ -353,6 +354,20 @@ func fetchMeshCA(nodes []Node) (caPEM, lockedKey []byte, err error) {
 	return nil, nil, fmt.Errorf("Cannot read the mesh CA from any existing node: %w", lastErr)
 }
 
+// checkNodeJoinable refuses a node that already belongs to another mesh.
+// A node with this mesh's own CA passes, so a retried add-nodes works.
+func checkNodeJoinable(node Node, meshCA []byte) error {
+	out, err := sshOutput(node, fmt.Sprintf("if sudo test -e %[1]s; then sudo cat %[1]s; fi", natsCAFile))
+	if err != nil {
+		return fmt.Errorf("Cannot check node '%s': %w", node.Host, err)
+	}
+	have := bytes.TrimSpace(out)
+	if len(have) > 0 && !bytes.Equal(have, bytes.TrimSpace(meshCA)) {
+		return fmt.Errorf("Node '%s' belongs to another mesh (it has a different CA). Remove it from that mesh first", node.Host)
+	}
+	return nil
+}
+
 // ---- The pinned CA on this machine ----
 
 func caPinPath(mesh string) (string, error) {
@@ -391,7 +406,7 @@ func pinMeshCA(mesh string, caPEM []byte) (path string, created bool, err error)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", false, err
 	}
-	if err := writeFileAtomic(path, caPEM, 0o644); err != nil {
+	if err := durable.WriteFile(path, caPEM, 0o644); err != nil {
 		return "", false, err
 	}
 	return path, true, nil

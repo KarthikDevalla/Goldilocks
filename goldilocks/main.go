@@ -1,16 +1,18 @@
-// add permissions to the operations performed on the vault.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"github.com/nats-io/nats.go"
-	"goldilocks/iam"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+
+	"goldilocks/iam"
+
+	"github.com/nats-io/nats.go"
 )
 
 func main() {
@@ -23,202 +25,122 @@ func main() {
 
 	switch command {
 
+	// ---- Cluster: these SSH into the nodes as <ssh-user> ----
+
 	case "cluster-init":
-		cli_ini_flgset := flag.NewFlagSet("initialize", flag.ExitOnError)
-		ssh_user := cli_ini_flgset.String("ssh-user", "", "SSH user for the nodes (default: $GOLDILOCKS_SSH_USER or ~/.ssh/config)")
-		if len(os.Args) < 4 {
-			fmt.Println("\nUsage:")
-			fmt.Println("  goldilocks cluster-init <mesh-name> <node1,node2,node3....>")
-			os.Exit(1)
-		}
-
-		meshName := os.Args[2]
-		nodesList := strings.Split(os.Args[3], ",")
-
-		if err := cli_ini_flgset.Parse(os.Args[4:]); err != nil {
-			fmt.Printf("Error parsing flags: %v\n", err)
-			os.Exit(1)
-		}
-
-		nodes := make([]Node, 0, len(nodesList))
-		for _, host := range nodesList {
-			host = strings.TrimSpace(host)
-			if host == "" {
-				continue
-			}
-
-			nodes = append(nodes, Node{Host: host, User: *ssh_user})
-		}
-
-		resp, err := InvokeClusterInit(meshName, nodes)
+		args := nodeCommandArgs(os.Args[2:], 2, "goldilocks cluster-init <mesh-name> <ssh-user>   (nodes are read from .gold)")
+		resp, err := InvokeClusterInit(args[0], args[1])
 		if err != nil {
-			fmt.Printf("Error intializing the cluster: %v", err)
-			os.Exit(1)
-		}
-		fmt.Println(resp)
-
-	case "cluster-decimate":
-		deci_flgset := flag.NewFlagSet("decimate", flag.ExitOnError)
-		force := deci_flgset.Bool("force", false, "Force deletion of the cluster without any confirmation.")
-
-		posArgs, err := parseInterspersed(deci_flgset, os.Args[2:])
-		if err != nil {
-			fmt.Printf("Error parsing flags: %v\n", err)
-			os.Exit(1)
-		}
-
-		if len(posArgs) < 1 {
-			fmt.Println("Usage: goldilocks cluster-decimate <mesh-name> [--force]")
-			os.Exit(1)
-		}
-
-		targetMesh := posArgs[0]
-		resp, err := handleClusterDecimate(targetMesh, *force)
-		if err != nil {
-			fmt.Printf("Cannot decimate the cluster: %s", err)
+			fmt.Printf("Error initializing the cluster: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
 
 	case "add-nodes":
-		if len(os.Args) != 4 {
-			fmt.Println("Invalid argument declaration.\nUsage:")
-			fmt.Println("  goldilocks add-nodes <mesh-name> <node1,node2,node3..>")
+		args := nodeCommandArgs(os.Args[2:], 3, "goldilocks add-nodes <mesh-name> <ssh-user> <node1,node2,...>")
+		meshName, sshUser := args[0], args[1]
+		nodes, err := parseNodeList(args[2], sshUser)
+		if err != nil {
+			fmt.Println(err)
 			os.Exit(1)
 		}
-		meshName := os.Args[2]
-		newNodesList := strings.Split(os.Args[3], ",")
-		nodes := make([]Node, 0, len(newNodesList))
-		for _, host := range newNodesList {
-			host = strings.TrimSpace(host)
-			if host == "" {
-				continue
-			}
-
-			nodes = append(nodes, Node{Host: host})
-		}
-
-		if len(nodes) == 0 {
-			fmt.Println("Nodes argument absent, mandatory parameter must be assigned")
-			os.Exit(1)
-		}
-
 		masterKey, version, err := readKeyBackup()
 		if err != nil {
 			fmt.Printf("Invalid master key backup: %v\n", err)
 			os.Exit(1)
 		}
-		resp, err := handleNodeAddition(meshName, nodes, masterKey, version)
+		resp, err := handleNodeAddition(meshName, nodes, masterKey, version, sshUser)
 		clear(masterKey)
 		if err != nil {
-			fmt.Printf("Cannot add sepcified nodes to the cluster: '%s' at the moment. Please try again.", meshName)
+			fmt.Printf("Cannot add the nodes to mesh '%s': %v\n", meshName, err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
 
 	case "kill-nodes":
-		if len(os.Args) < 4 {
-			fmt.Println("Invalid argument declaration.\nUsage:")
-			fmt.Println("  goldilocks kill-nodes <mesh-name> <node-x>")
+		args := nodeCommandArgs(os.Args[2:], 3, "goldilocks kill-nodes <mesh-name> <ssh-user> <node1,node2,...>")
+		meshName, sshUser := args[0], args[1]
+		nodes, err := parseNodeList(args[2], sshUser)
+		if err != nil {
+			fmt.Println(err)
 			os.Exit(1)
 		}
-		meshName := os.Args[2]
-		oldNodesList := strings.Split(os.Args[3], ",")
-		nodes := make([]Node, 0, len(oldNodesList))
-		for _, host := range oldNodesList {
-			host = strings.TrimSpace(host)
-			if host == "" {
-				continue
+		resp, err := handleNodeKilling(meshName, nodes, sshUser)
+		if resp != "" {
+			fmt.Println(resp)
+		}
+		if err != nil {
+			if !errors.Is(err, errNodesSkipped) {
+				fmt.Printf("Cannot remove the nodes from mesh '%s': %v\n", meshName, err)
 			}
-
-			nodes = append(nodes, Node{Host: host})
-		}
-		resp, err := handleNodeKilling(meshName, nodes)
-		if err != nil {
-			fmt.Printf("Cannot kill the specified nodes on the cluster: '%s' at the moment. Please try again.", meshName)
 			os.Exit(1)
 		}
-		fmt.Println(resp)
-
-	case "cluster-alter":
-		if len(os.Args) < 4 {
-			fmt.Println("Invalid argument declaration.\nUsage:")
-			fmt.Println("  goldilocks cluster-alter <mesh-name> <old-node->new-node>")
-			os.Exit(1)
-		}
-		meshName := os.Args[2]
-		upnodes := os.Args[3]
-		replacement, err := NodeReplacement(upnodes)
-		if err != nil {
-			fmt.Printf("Issue replacing the node:%s", err)
-			os.Exit(1)
-		}
-		resp, err := handleClusterMorph(meshName, replacement)
-		if err != nil {
-			fmt.Printf("Cannot update the following the nodes:%s", err)
-			os.Exit(1)
-		}
-		fmt.Println(resp)
 
 	case "cluster-status":
-		if len(os.Args) < 3 {
-			fmt.Println("Invalid argument declaration.\nUsage:")
-			fmt.Println("  goldilocks cluster-status <mesh-name>")
-			os.Exit(1)
-		}
-
-		targetMesh := os.Args[2]
-
-		resp, err := invokeClusterHealth(targetMesh)
+		args := nodeCommandArgs(os.Args[2:], 2, "goldilocks cluster-status <mesh-name> <ssh-user>")
+		resp, err := invokeClusterHealth(args[0], args[1])
 		if err != nil {
-			fmt.Printf("Cannot fetch the current status of the mesh '%s' :%s", targetMesh, err)
+			fmt.Printf("Cannot fetch the status of mesh '%s': %v\n", args[0], err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
 
-	case "create-vault": // the replicas should match the number of nodes ponder on this
-		cv_flgset := flag.NewFlagSet("create-vault", flag.ExitOnError)
-		replicas := cv_flgset.Int("replicas", defaultVaultReplicas, "Number of nodes that keep a copy of the vault (default: 3, or every node if fewer)")
-		maxSizeMB := cv_flgset.Int64("maxsize", 2, "Max storage capacity in MB (e.g. 2000 for 2GB)")
-		maxValueSizeMB := cv_flgset.Int64("maxvaluesize", 1, "Max single value size in MB")
-		history := cv_flgset.Int("history", 5, "Number of historical revisions to keep")
-		compression := cv_flgset.Bool("compression", true, "Enable S2 stream compression")
-
-		posArgs, err := parseInterspersed(cv_flgset, os.Args[2:])
+	case "cluster-decimate":
+		fs := flag.NewFlagSet("cluster-decimate", flag.ExitOnError)
+		force := fs.Bool("force", false, "Tear down the mesh without asking for confirmation")
+		posArgs, err := parseInterspersed(fs, os.Args[2:])
 		if err != nil {
 			fmt.Printf("Error parsing flags: %v\n", err)
 			os.Exit(1)
 		}
+		args := nodeCommandArgs(posArgs, 2, "goldilocks cluster-decimate <mesh-name> <ssh-user> [--force]")
+		resp, err := handleClusterDecimate(args[0], *force, args[1])
+		if resp != "" {
+			fmt.Println(resp)
+		}
+		if err != nil {
+			if !errors.Is(err, errNodesSkipped) {
+				fmt.Printf("Cannot decimate the cluster: %v\n", err)
+			}
+			os.Exit(1)
+		}
 
+	// ---- Vaults ----
+
+	case "create-vault":
+		cvFlgset := flag.NewFlagSet("create-vault", flag.ExitOnError)
+		replicas := cvFlgset.Int("replicas", defaultVaultReplicas, "Copies of the vault: 1, 3 or 5")
+		maxSizeMB := cvFlgset.Int64("maxsize", 2, "Vault capacity in MB (1 to 1048576)")
+		maxValueKB := cvFlgset.Int64("maxvaluesize", maxSecretSizeKB, "Largest single secret in KB (1 to 1024)")
+		history := cvFlgset.Int("history", 5, "Revisions kept per secret (1 to 64)")
+		compression := cvFlgset.Bool("compression", true, "Enable S2 stream compression")
+
+		posArgs, err := parseInterspersed(cvFlgset, os.Args[2:])
+		if err != nil {
+			fmt.Printf("Error parsing flags: %v\n", err)
+			os.Exit(1)
+		}
 		if len(posArgs) < 2 {
 			fmt.Println("Usage: goldilocks create-vault <mesh-name> <vault-name> [flags]")
 			os.Exit(1)
 		}
-
 		targetMesh := posArgs[0]
 		targetVault := posArgs[1]
-		if err := validateReplicas(*replicas); err != nil {
+		spec, err := newVaultSpec(*replicas, *history, *maxSizeMB, *maxValueKB, *compression)
+		if err != nil {
 			fmt.Println(err)
 			os.Exit(1)
 		}
 		nc, goldcfg := mustConnectMesh(targetMesh)
 		defer nc.Drain()
 
-		if *replicas > len(goldcfg.Nodes) {
-			fmt.Printf("Replicas cannot be greater than the number of nodes. Provided '%d', maximum expected '%d'\n", *replicas, len(goldcfg.Nodes))
+		if spec.Replicas > len(goldcfg.Nodes) {
+			fmt.Printf("Replicas cannot be greater than the number of nodes. Provided '%d', maximum expected '%d'\n", spec.Replicas, len(goldcfg.Nodes))
 			os.Exit(1)
-		}
-
-		spec := vaultSpec{
-			Replicas:     *replicas,
-			History:      uint8(*history),
-			MaxBytes:     *maxSizeMB * 1024 * 1024,
-			MaxValueSize: int32(*maxValueSizeMB * 1024 * 1024),
-			Compression:  *compression,
 		}
 		resp, err := workerCreateVault(nc, ctx, targetMesh, targetVault, spec)
 		if err != nil {
-			fmt.Printf("Error creating the vault: %v", err)
+			fmt.Printf("Error creating the vault: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
@@ -234,7 +156,7 @@ func main() {
 
 		resp, err := workerListVaults(nc, ctx, targetMesh)
 		if err != nil {
-			fmt.Printf("Error encountered while fecthing the vaults from mesh '%s': %s", targetMesh, err)
+			fmt.Printf("Error encountered while fetching the vaults from mesh '%s': %s\n", targetMesh, err)
 			os.Exit(1)
 		}
 		for _, vault := range resp {
@@ -253,26 +175,42 @@ func main() {
 
 		resp, err := workerDestroyVault(nc, ctx, targetMesh, targetVault)
 		if err != nil {
-			fmt.Printf("Encountered an issue destroying the vault: %v", err)
+			fmt.Printf("Encountered an issue destroying the vault: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
 
-	case "set":
-		if len(os.Args) < 6 {
-			fmt.Println("Usage: goldilocks set <mesh-name> <vault> <key> <value>")
+	// ---- Secrets ----
+
+	case "set", "update":
+		if len(os.Args) < 5 || len(os.Args) > 6 {
+			fmt.Printf("Usage: goldilocks %s <mesh-name> <vault> <key> [value]   (omit value to type it hidden, or pipe it in)\n", command)
 			os.Exit(1)
 		}
-		targetMesh := os.Args[2]
-		targetVault := os.Args[3]
-		Key := os.Args[4]
-		Value := os.Args[5]
+		targetMesh, targetVault, key := os.Args[2], os.Args[3], os.Args[4]
+		var value string
+		if len(os.Args) == 6 {
+			value = os.Args[5]
+		} else {
+			v, err := readHiddenLine("Secret value: ")
+			if err != nil {
+				fmt.Printf("Cannot read the value: %v\n", err)
+				os.Exit(1)
+			}
+			value = v
+		}
 		nc, _ := mustConnectMesh(targetMesh)
 		defer nc.Drain()
 
-		resp, err := workerSet(nc, ctx, targetMesh, targetVault, Key, []byte(Value))
+		var resp string
+		var err error
+		if command == "set" {
+			resp, err = workerSet(nc, ctx, targetMesh, targetVault, key, []byte(value))
+		} else {
+			resp, err = workerUpdate(nc, ctx, targetMesh, targetVault, key, []byte(value))
+		}
 		if err != nil {
-			fmt.Printf("Couldn't add secret: '%s' to the specified vault: '%s'. Failed with error: %v\n", Key, fmt.Sprintf("%s@%s", targetMesh, targetVault), err)
+			fmt.Printf("Cannot %s secret '%s' in vault '%s': %v\n", command, key, targetVault, err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
@@ -294,36 +232,17 @@ func main() {
 		}
 		fmt.Println(val)
 
-	case "update":
-		if len(os.Args) < 6 {
-			fmt.Println("Usage: goldilocks update <mesh-name> <vault> <key> <value>")
-			os.Exit(1)
-		}
-		targetMesh := os.Args[2]
-		targetVault := os.Args[3]
-		Key := os.Args[4]
-		Value := os.Args[5]
-		nc, _ := mustConnectMesh(targetMesh)
-		defer nc.Drain()
-
-		resp, err := workerUpdate(nc, ctx, targetMesh, targetVault, Key, []byte(Value))
-		if err != nil {
-			fmt.Printf("Secret updation for key '%s' on vault '%s' failed: %v", Key, targetVault, err)
-			os.Exit(1)
-		}
-		fmt.Println(resp)
-
 	case "purge":
-		pur_flgset := flag.NewFlagSet("purge", flag.ExitOnError)
-		force := pur_flgset.Bool("force", false, "Force deletion of the secret without any history.")
+		purFlgset := flag.NewFlagSet("purge", flag.ExitOnError)
+		force := purFlgset.Bool("force", false, "Force deletion of the secret without any history.")
 
-		posArgs, err := parseInterspersed(pur_flgset, os.Args[2:])
+		posArgs, err := parseInterspersed(purFlgset, os.Args[2:])
 		if err != nil {
 			fmt.Printf("Error parsing flags: %v\n", err)
 			os.Exit(1)
 		}
 		if len(posArgs) < 3 {
-			fmt.Println("Usage: goldilocks purge <mesh-name> <vault> <key> <--force>")
+			fmt.Println("Usage: goldilocks purge <mesh-name> <vault> <key> [--force]")
 			os.Exit(1)
 		}
 
@@ -335,17 +254,16 @@ func main() {
 
 		resp, err := workerPurge(nc, ctx, targetMesh, targetVault, Key, *force)
 		if err != nil {
-			fmt.Printf("Cannot purge the key '%s' from the vault '%s', failed with error: '%v", Key, targetVault, err)
+			fmt.Printf("Cannot purge the key '%s' from the vault '%s', failed with error: %v\n", Key, targetVault, err)
 			os.Exit(1)
 		}
 		fmt.Println(resp)
 
 	case "run":
 		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks run <binary-name> <file-name>")
+			fmt.Println("Usage: goldilocks run <command> [args...]")
 			os.Exit(1)
 		}
-
 		goldcfg, err := loadGoldConfig(".gold")
 		if err != nil {
 			fmt.Println(err)
@@ -356,38 +274,33 @@ func main() {
 			fmt.Println(err)
 			os.Exit(1)
 		}
-
-		env := os.Environ()
-
 		injected, err := handleSecretInjection(nc, ctx, goldcfg)
 		nc.Drain()
 		if err != nil {
-			fmt.Printf("Injection failure, failed with error: %v", err)
+			fmt.Printf("Injection failure: %v\n", err)
 			os.Exit(1)
 		}
-		env = append(env, injected...)
 
 		cmd := exec.Command(os.Args[2], os.Args[3:]...)
-		cmd.Env = env
-
+		cmd.Env = append(os.Environ(), injected...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 
 		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				os.Exit(exitErr.ExitCode()) // pass the child's exit code through
+			}
+			fmt.Println(err)
 			os.Exit(1)
 		}
 
-	case "rotate-key":
-		if len(os.Args) < 2 {
-			fmt.Println("Usage: goldilocks rotate-key <mesh-name>")
-			os.Exit(1)
-		}
-		fmt.Println("Not implemented yet")
+	// ---- Access ----
 
 	case "set-seed":
 		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks set-seed <mesh-name>    (reads the token from stdin)")
+			fmt.Println("Usage: goldilocks set-seed <mesh-name>    (asks for the token, or pipe it in)")
 			os.Exit(1)
 		}
 		targetMesh := os.Args[2]
@@ -403,23 +316,46 @@ func main() {
 		}
 		fmt.Printf("Token for mesh '%s' saved to %s. Check it with 'goldilocks whoami %s'.\n", targetMesh, path, targetMesh)
 
-	case "import-key":
-		resp, err := runImportKey()
-		if err != nil {
-			fmt.Printf("Master key import failed: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println(resp)
-
-	case "thread-genesis":
+	case "whoami":
 		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks thread-genesis <mesh-name>")
+			fmt.Println("Usage: goldilocks whoami <mesh-name>")
 			os.Exit(1)
 		}
-		if err := runAgent(os.Args[2]); err != nil {
-			fmt.Printf("Worker failed: %v\n", err)
+		targetMesh := os.Args[2]
+		nc, _ := mustConnectMesh(targetMesh)
+		defer nc.Drain()
+		resp, err := workerWhoAmI(nc, ctx, targetMesh)
+		if err != nil {
+			fmt.Println(err)
 			os.Exit(1)
 		}
+		fmt.Print(resp)
+
+	case "trust-ca":
+		if len(os.Args) < 3 {
+			fmt.Println("Usage: goldilocks trust-ca <mesh-name> < ca.pem")
+			os.Exit(1)
+		}
+		targetMesh := os.Args[2]
+		caPEM, err := io.ReadAll(io.LimitReader(os.Stdin, 64*1024))
+		if err != nil {
+			fmt.Printf("Cannot read the CA certificate: %v\n", err)
+			os.Exit(1)
+		}
+		path, created, err := pinMeshCA(targetMesh, caPEM)
+		if err != nil {
+			fmt.Printf("Cannot trust this CA: %v\n", err)
+			os.Exit(1)
+		}
+		fingerprint, _ := caFingerprint(caPEM)
+		if created {
+			fmt.Printf("CA for mesh '%s' pinned at %s\n", targetMesh, path)
+		} else {
+			fmt.Printf("This CA was already pinned for mesh '%s' (%s)\n", targetMesh, path)
+		}
+		fmt.Printf("Fingerprint: %s\nCheck it with your mesh admin before using the mesh.\n", fingerprint)
+
+	// ---- Users and permissions ----
 
 	case "add-user":
 		if len(os.Args) < 5 || len(os.Args) > 6 {
@@ -513,44 +449,25 @@ func main() {
 		}
 		fmt.Println(resp)
 
-	case "whoami":
-		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks whoami <mesh-name>")
-			os.Exit(1)
-		}
-		targetMesh := os.Args[2]
-		nc, _ := mustConnectMesh(targetMesh)
-		defer nc.Drain()
-		resp, err := workerWhoAmI(nc, ctx, targetMesh)
-		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
-		}
-		fmt.Print(resp)
+	// ---- Run on the nodes by goldilocks itself ----
 
-	case "trust-ca":
+	case "import-key":
+		resp, err := runImportKey()
+		if err != nil {
+			fmt.Printf("Master key import failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(resp)
+
+	case "thread-genesis":
 		if len(os.Args) < 3 {
-			fmt.Println("Usage: goldilocks trust-ca <mesh-name> < ca.pem")
+			fmt.Println("Usage: goldilocks thread-genesis <mesh-name>")
 			os.Exit(1)
 		}
-		targetMesh := os.Args[2]
-		caPEM, err := io.ReadAll(io.LimitReader(os.Stdin, 64*1024))
-		if err != nil {
-			fmt.Printf("Cannot read the CA certificate: %v\n", err)
+		if err := runAgent(os.Args[2]); err != nil {
+			fmt.Printf("Worker failed: %v\n", err)
 			os.Exit(1)
 		}
-		path, created, err := pinMeshCA(targetMesh, caPEM)
-		if err != nil {
-			fmt.Printf("Cannot trust this CA: %v\n", err)
-			os.Exit(1)
-		}
-		fingerprint, _ := caFingerprint(caPEM)
-		if created {
-			fmt.Printf("CA for mesh '%s' pinned at %s\n", targetMesh, path)
-		} else {
-			fmt.Printf("This CA was already pinned for mesh '%s' (%s)\n", targetMesh, path)
-		}
-		fmt.Printf("Fingerprint: %s\nCheck it with your mesh admin before using the mesh.\n", fingerprint)
 
 	case "node-health":
 		fmt.Println(localNodeHealthJSON())
@@ -577,6 +494,31 @@ func main() {
 		}
 		os.Stdout.Write(csr)
 
+	case "peer-remove": // run on a remaining node (as root) by kill-nodes, over SSH
+		if len(os.Args) < 3 {
+			fmt.Println("Usage: goldilocks peer-remove <node-host>")
+			os.Exit(1)
+		}
+		if err := removeMetaPeer(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
+	case "list-roles":
+		if len(os.Args) < 3 {
+			fmt.Println("Usage: goldilocks list-roles <mesh-name>")
+			os.Exit(1)
+		}
+		targetMesh := os.Args[2]
+		nc, _ := mustConnectMesh(targetMesh)
+		defer nc.Drain()
+		resp, err := workerListRoles(nc, ctx, targetMesh)
+		if err != nil {
+			fmt.Printf("Cannot list the roles of mesh '%s': %v\n", targetMesh, err)
+			os.Exit(1)
+		}
+		fmt.Print(resp)
+
 	case "version":
 		fmt.Println(versionString())
 
@@ -584,7 +526,6 @@ func main() {
 		fmt.Printf("Unknown command '%s'. Run 'goldilocks help' for usage.\n", command)
 		os.Exit(1)
 	}
-
 }
 
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -600,6 +541,40 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		positional = append(positional, rest[0])
 		args = rest[1:]
 	}
+}
+
+// nodeCommandArgs checks the arguments of a command that SSHes into the
+// nodes: <mesh> <ssh-user>, then any others. Exits with the usage line
+// when the count is wrong or the user is invalid.
+func nodeCommandArgs(args []string, want int, usage string) []string {
+	if len(args) != want {
+		fmt.Println("Usage: " + usage)
+		os.Exit(1)
+	}
+	if err := validateSSHUser(args[1]); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	return args
+}
+
+// parseNodeList turns "host1,host2" into nodes that log in as user.
+func parseNodeList(arg, user string) ([]Node, error) {
+	var nodes []Node
+	for _, host := range strings.Split(arg, ",") {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		if err := validateNodeHost(host); err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, Node{Host: host, User: user})
+	}
+	if len(nodes) == 0 {
+		return nil, errors.New("No nodes given")
+	}
+	return nodes, nil
 }
 
 func mustConnectMesh(targetMesh string) (*nats.Conn, *GoldilocksConfig) {

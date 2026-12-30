@@ -1,23 +1,15 @@
 package main
 
 // Sealed replies.
-//
-// A worker's reply travels through an "inbox" inside NATS, and any client
-// connected to NATS can listen on every inbox (NATS cannot stop a wildcard
-// subscription to _INBOX.>). So each request carries a one-time public key,
-// an open padlock: the worker locks its reply with it, and only the client
-// that made the request holds the private key that opens it. The private key
-// never leaves the client and is wiped after the reply is opened.
-//
-// This keeps replies (secret values, new tokens) private. It does not hide
-// requests, and it does not prove that a reply came from a worker: other
-// clients can still read requests and could post into an inbox. Both are
-// closed in step 3c, where clients may only send requests to the workers.
+// This keeps replies (secret values, new tokens) private. Visitors may only
+// publish to worker subjects (natsauth.go), so they cannot read requests or
+// post fake replies into an inbox either.
 
 import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+
 	"golang.org/x/crypto/nacl/box"
 )
 

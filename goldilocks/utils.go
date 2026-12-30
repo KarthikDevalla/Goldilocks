@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
+
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/sync/errgroup"
-	"regexp"
-	"strings"
 )
 
-var restrictedEntity = errors.New("Cannot access restricted resource")
+var errRestricted = errors.New("Cannot access restricted resource")
 
 var vaultNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
@@ -23,7 +24,7 @@ func validateVault(targetVault string) error {
 		return fmt.Errorf("Invalid vault name '%s': only letters, digits, '_' and '-' are allowed", targetVault)
 	}
 	if targetVault == identityVaultName || strings.HasPrefix(targetVault, "__") {
-		return restrictedEntity
+		return errRestricted
 	}
 	return nil
 }
@@ -46,20 +47,20 @@ func handleAddSecret(js jetstream.JetStream, ctx context.Context, targetMesh str
 	if err := validateSecretName(Key); err != nil {
 		return "", err
 	}
-	resolved_vault_name := vaultBucketName(targetMesh, targetVault)
-	kv, err := js.KeyValue(ctx, resolved_vault_name)
+	resolvedVaultName := vaultBucketName(targetMesh, targetVault)
+	kv, err := js.KeyValue(ctx, resolvedVaultName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
-			return "", fmt.Errorf("Vault: '%s' not found. Please initialize the vault before adding secrets.: %w", resolved_vault_name, err)
+			return "", fmt.Errorf("Vault: '%s' not found. Please initialize the vault before adding secrets.: %w", resolvedVaultName, err)
 		}
 		return "", fmt.Errorf("Publishing error: %w", err)
 	}
-	dek, err := getOrCreateVaultDEK(ctx, kv, resolved_vault_name, keys)
+	dek, err := getOrCreateVaultDEK(ctx, kv, resolvedVaultName, keys)
 	if err != nil {
 		return "", fmt.Errorf("Cannot fetch the vault's DEK, failed with error %w", err)
 	}
 
-	cipherText, err := Encrypt(Value, dek, secretAAD(resolved_vault_name, Key))
+	cipherText, err := Encrypt(Value, dek, secretAAD(resolvedVaultName, Key))
 	clear(dek)
 	if err != nil {
 		return "", fmt.Errorf("Cannot encrypt the key :%s, failed with error %w", Key, err)
@@ -67,17 +68,17 @@ func handleAddSecret(js jetstream.JetStream, ctx context.Context, targetMesh str
 
 	rev, err := kv.Create(ctx, Key, cipherText)
 	if err != nil {
-		return "", fmt.Errorf("Cannot publish secret '%s' to the specified vault '%s':%w\n", Key, resolved_vault_name, err)
+		return "", fmt.Errorf("Cannot publish secret '%s' to the specified vault '%s':%w\n", Key, resolvedVaultName, err)
 	}
-	return fmt.Sprintf("Successfully published secret '%s' to vault '%s' (Revision: %d)\n", Key, resolved_vault_name, rev), nil
+	return fmt.Sprintf("Successfully published secret '%s' to vault '%s' (Revision: %d)\n", Key, resolvedVaultName, rev), nil
 }
 
 func handleGetSecret(js jetstream.JetStream, ctx context.Context, targetMesh string, targetVault string, Key string, keys *masterKeys) (string, error) {
 	if err := validateSecretName(Key); err != nil {
 		return "", err
 	}
-	resolved_vault_name := vaultBucketName(targetMesh, targetVault)
-	kv, err := js.KeyValue(ctx, resolved_vault_name)
+	resolvedVaultName := vaultBucketName(targetMesh, targetVault)
+	kv, err := js.KeyValue(ctx, resolvedVaultName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
 			return "", fmt.Errorf("Vault: '%s' not found. Please initialize the vault before fecthing secrets.: %w\n", targetVault, err)
@@ -89,17 +90,17 @@ func handleGetSecret(js jetstream.JetStream, ctx context.Context, targetMesh str
 	val, err := kv.Get(ctx, Key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return "", fmt.Errorf("key '%s' absent in vault '%s'", Key, resolved_vault_name)
+			return "", fmt.Errorf("key '%s' absent in vault '%s'", Key, resolvedVaultName)
 		}
-		return "", fmt.Errorf("Cannot fetch secret: '%s' to the specified vault: '%s'", Key, resolved_vault_name)
+		return "", fmt.Errorf("Cannot fetch secret: '%s' to the specified vault: '%s'", Key, resolvedVaultName)
 	}
 
-	dek, err := getVaultDEK(ctx, kv, resolved_vault_name, keys)
+	dek, err := getVaultDEK(ctx, kv, resolvedVaultName, keys)
 	if err != nil {
 		return "", fmt.Errorf("Cannot fetch the vault's DEK, failed with error %w", err)
 	}
 
-	plaintext, err := Decrypt(val.Value(), dek, secretAAD(resolved_vault_name, Key))
+	plaintext, err := Decrypt(val.Value(), dek, secretAAD(resolvedVaultName, Key))
 	clear(dek)
 	if err != nil {
 		return "", fmt.Errorf("Cannot perorm secret decryption, failed with error: %w", err)
@@ -112,8 +113,8 @@ func handleUpdateSecret(js jetstream.JetStream, ctx context.Context, targetMesh 
 	if err := validateSecretName(Key); err != nil {
 		return "", err
 	}
-	resolved_vault_name := vaultBucketName(targetMesh, targetVault)
-	kv, err := js.KeyValue(ctx, resolved_vault_name)
+	resolvedVaultName := vaultBucketName(targetMesh, targetVault)
+	kv, err := js.KeyValue(ctx, resolvedVaultName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
 			return "", fmt.Errorf("Vault: '%s' not found. Please initialize the vault before fecthing secrets.: %w\n", targetVault, err)
@@ -125,16 +126,16 @@ func handleUpdateSecret(js jetstream.JetStream, ctx context.Context, targetMesh 
 	val, err := kv.Get(ctx, Key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return "", fmt.Errorf("key '%s' absent in vault '%s'", Key, resolved_vault_name)
+			return "", fmt.Errorf("key '%s' absent in vault '%s'", Key, resolvedVaultName)
 		}
-		return "", fmt.Errorf("Cannot fetch secret: '%s' from the specified vault: '%s': %w", Key, resolved_vault_name, err)
+		return "", fmt.Errorf("Cannot fetch secret: '%s' from the specified vault: '%s': %w", Key, resolvedVaultName, err)
 	}
-	dek, err := getVaultDEK(ctx, kv, resolved_vault_name, keys)
+	dek, err := getVaultDEK(ctx, kv, resolvedVaultName, keys)
 	if err != nil {
 		return "", fmt.Errorf("Cannot fetch the vault's DEK, failed with error %w", err)
 	}
 
-	cipherText, err := Encrypt(Value, dek, secretAAD(resolved_vault_name, Key))
+	cipherText, err := Encrypt(Value, dek, secretAAD(resolvedVaultName, Key))
 	clear(dek)
 	if err != nil {
 		return "", fmt.Errorf("Cannot encrypt the key :%s, failed with error %w", Key, err)
@@ -142,22 +143,22 @@ func handleUpdateSecret(js jetstream.JetStream, ctx context.Context, targetMesh 
 
 	newrev, err := kv.Update(ctx, Key, cipherText, val.Revision())
 	if err != nil {
-		return "", fmt.Errorf("Revision mismatch aborting secret updation for key '%s' on vault '%s': %w\n", Key, resolved_vault_name, err)
+		return "", fmt.Errorf("Revision mismatch aborting secret updation for key '%s' on vault '%s': %w\n", Key, resolvedVaultName, err)
 	}
-	return fmt.Sprintf("Secret updation for Key '%s' on vault '%s' successful. Revision incremented to '%d'", Key, resolved_vault_name, newrev), nil
+	return fmt.Sprintf("Secret updation for Key '%s' on vault '%s' successful. Revision incremented to '%d'", Key, resolvedVaultName, newrev), nil
 }
 
 func handlePurgeSecret(js jetstream.JetStream, ctx context.Context, targetMesh string, targetVault string, Key string, forceFlag bool) (string, error) {
 	if err := validateSecretName(Key); err != nil {
 		return "", err
 	}
-	resolved_vault_name := vaultBucketName(targetMesh, targetVault)
-	kv, err := js.KeyValue(ctx, resolved_vault_name)
+	resolvedVaultName := vaultBucketName(targetMesh, targetVault)
+	kv, err := js.KeyValue(ctx, resolvedVaultName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
 			return "", fmt.Errorf("Vault: '%s' not found. Please initialize the vault before purging secrets.: %w\n", targetVault, err)
 		}
-		return "", fmt.Errorf("Couldn't detect the secret '%s''s presence in the vault '%s'  %w\n", Key, resolved_vault_name, err)
+		return "", fmt.Errorf("Couldn't detect the secret '%s''s presence in the vault '%s'  %w\n", Key, resolvedVaultName, err)
 
 	}
 
@@ -166,15 +167,15 @@ func handlePurgeSecret(js jetstream.JetStream, ctx context.Context, targetMesh s
 		if err != nil {
 			return "", fmt.Errorf("failed to permanently purge key '%s': %w", Key, err)
 		}
-		return fmt.Sprintf("Key purged. Irreversible operation performed."), nil
+		return fmt.Sprintf("Key '%s' purged from the vault '%s'. Irreversible operation performed.", Key, targetVault), nil
 	}
 
 	entry, err := kv.Get(ctx, Key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return "", fmt.Errorf("key '%s' absent in vault '%s'. Failed with:%w", Key, resolved_vault_name, err)
+			return "", fmt.Errorf("key '%s' absent in vault '%s'. Failed with:%w", Key, resolvedVaultName, err)
 		}
-		return "", fmt.Errorf("Cannot fetch secret: '%s' from the specified vault: '%s'. Failed with %w", Key, resolved_vault_name, err)
+		return "", fmt.Errorf("Cannot fetch secret: '%s' from the specified vault: '%s'. Failed with %w", Key, resolvedVaultName, err)
 	}
 
 	err = kv.Delete(ctx, Key, jetstream.LastRevision(entry.Revision()))
@@ -182,12 +183,12 @@ func handlePurgeSecret(js jetstream.JetStream, ctx context.Context, targetMesh s
 		return "", fmt.Errorf("Revision mismatch. It is possible that the secret is updated since last read: %w", err)
 	}
 
-	return fmt.Sprintf("Key '%s' deleted successfully from vault '%s'", Key, resolved_vault_name), nil
+	return fmt.Sprintf("Key '%s' deleted successfully from vault '%s'", Key, resolvedVaultName), nil
 }
 
 func handleDestroyVault(js jetstream.JetStream, ctx context.Context, targetMesh string, targetVault string) (string, error) {
-	resolved_vault_name := vaultBucketName(targetMesh, targetVault)
-	_, err := js.KeyValue(ctx, resolved_vault_name)
+	resolvedVaultName := vaultBucketName(targetMesh, targetVault)
+	_, err := js.KeyValue(ctx, resolvedVaultName)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrBucketNotFound) {
 			return "", fmt.Errorf("Specified vault: %s not found, failed with error: %w", targetVault, err)
@@ -195,52 +196,38 @@ func handleDestroyVault(js jetstream.JetStream, ctx context.Context, targetMesh 
 		return "", fmt.Errorf("Error encountered while destroying the vault:%w", err)
 
 	}
-	err = js.DeleteKeyValue(ctx, resolved_vault_name)
+	err = js.DeleteKeyValue(ctx, resolvedVaultName)
 	if err != nil {
-		return "", fmt.Errorf("Error deleting the vault '%s'. Failed with %w", resolved_vault_name, err)
+		return "", fmt.Errorf("Error deleting the vault '%s'. Failed with %w", resolvedVaultName, err)
 	}
 
-	return fmt.Sprintf("Vault '%s' deleted sucessfully.", resolved_vault_name), nil
+	return fmt.Sprintf("Vault '%s' deleted sucessfully.", resolvedVaultName), nil
 }
 
 func handleSecretInjection(nc *nats.Conn, ctx context.Context, goldcfg *GoldilocksConfig) ([]string, error) {
-	InjectionList := goldcfg.INJECT
-
-	isValid, err := validateInjectionList(InjectionList)
-	if !isValid {
-		return nil, fmt.Errorf("Secret injection contract violation, failed with %w", err)
+	entries, err := parseInjectList(goldcfg.INJECT)
+	if err != nil {
+		return nil, fmt.Errorf("Secret injection contract violation: %w", err)
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(16)
 
-	injected := make([]string, len(InjectionList))
-
-	for i, injection := range InjectionList {
+	injected := make([]string, len(entries))
+	for i, e := range entries {
+		i, e := i, e // each goroutine gets its own copy (needed before Go 1.22)
 		g.Go(func() error {
-			parts := strings.SplitN(injection, ".", 2)
-			vault := parts[0]
-			key := parts[1]
-
-			if err := validateSecretName(key); err != nil {
-				return fmt.Errorf("INJECT entry '%s': %w", injection, err)
-			}
-
-			value, err := workerGet(nc, ctx, goldcfg.Cluster, vault, key)
+			value, err := workerGet(nc, ctx, goldcfg.Cluster, e.vault, e.key)
 			if err != nil {
-				return fmt.Errorf("Failed fecthing the key: '%s' from vault: '%s', \nfailed with error: %w", key, vault, err)
+				return fmt.Errorf("Failed fetching key '%s' from vault '%s' for $%s: %w", e.key, e.vault, e.env, err)
 			}
-			injected[i] = key + "=" + value
-
+			injected[i] = e.env + "=" + value
 			return nil
 		})
 	}
-
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-
 	return injected, nil
-
 }
 
 func listAllVaults(js jetstream.JetStream, ctx context.Context, targetMesh string) ([]string, error) {

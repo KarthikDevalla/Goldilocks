@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go"
+	"goldilocks/durable"
 	"goldilocks/iam"
-	"gopkg.in/yaml.v3"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/nats-io/nats.go"
+	"gopkg.in/yaml.v3"
 )
 
 type Node struct {
@@ -21,9 +22,9 @@ type Node struct {
 }
 
 type GoldilocksConfig struct {
-	Cluster string   `yaml:"CLUSTER"`
-	Nodes   []string `yaml:"NODES"`
-	INJECT  []string `yaml:"INJECT"`
+	Cluster string    `yaml:"CLUSTER"`
+	Nodes   []string  `yaml:"NODES"`
+	INJECT  InjectMap `yaml:"INJECT"`
 }
 
 type NodeHealth struct {
@@ -33,99 +34,19 @@ type NodeHealth struct {
 	NATSHealthy        bool
 	JetstreamHealthy   bool
 	RoutesHealthy      bool
-	NumRoutes          int
 	ConnectedServerIDS []string
+	ConfigLoadTime     time.Time // when NATS last (re)loaded its config
 	Error              string
 }
 
-const natsInstallPath = "/usr/local/bin/nats-server"
-const natsStoreDir = "/var/lib/nats/jetstream"
+const (
+	natsInstallPath = "/usr/local/bin/nats-server"
+	natsStoreDir    = "/var/lib/nats/jetstream"
+	natsConfFile    = "/etc/nats/nats.conf"
+	natsServicePath = "/etc/systemd/system/nats.service"
+)
 
-func validateClusterInput(meshName string, nodes []Node) error {
-	if meshName == "" {
-		return errors.New("Mesh name cannot be empty.")
-	}
-
-	if !meshNamePattern.MatchString(meshName) {
-		return errors.New("Mesh name may only contain letters, digits, '-' and '.")
-	}
-
-	if err := checkClusterSize(len(nodes)); err != nil {
-		return err
-	}
-
-	seen := make(map[string]bool)
-
-	for _, node := range nodes {
-		if node.Host == "" {
-			return errors.New("Node hosts cannot be Null")
-		}
-
-		if seen[node.Host] {
-			return fmt.Errorf("Encountered duplicate nodes: %s", node.Host)
-		}
-		seen[node.Host] = true
-
-	}
-	return nil
-}
-
-func nodeReady(node Node) (bool, error) {
-	commands := fmt.Sprintf(`
-	if ! command -v systemctl >/dev/null 2>&1; then
-		exit 10
-	fi
-
-	if ! test -x %s; then
-		exit 11
-	fi
-
-	if ! test -f /etc/systemd/system/nats.service; then
-		exit 12
-	fi
-
-	installed_version=$(%s --version 2>/dev/null)
-
-	if ! echo "$installed_version" | grep -q "%s"; then
-		exit 13
-	fi
-	`, natsInstallPath, natsInstallPath, embeddedNATSVersion)
-
-	target := resolveSSHTarget(node)
-
-	cmd := exec.Command("ssh", target, commands)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if exiterr, ok := err.(*exec.ExitError); ok {
-			switch exiterr.ExitCode() {
-			case 10, 11, 12:
-				return false, nil
-			}
-		}
-		return false, fmt.Errorf("Failed checking the node '%s':'%s'", node.Host, strings.TrimSpace(string(output)))
-	}
-	return true, nil
-}
-
-func createNatsDirectories(node Node) error {
-	commands := fmt.Sprintf(`
-	set -e
-
-	sudo mkdir -p /etc/nats
-	sudo mkdir -p %s
-	sudo mkdir -p /var/log/nats
-	`, natsStoreDir)
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, commands)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't start the server: %s", string(output))
-	}
-	return nil
-}
-
-func deployNatsService(node Node) error {
-	service := `[Unit]
+const natsServiceUnit = `[Unit]
 Description=NATS Server
 After=network.target
 
@@ -138,40 +59,84 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 `
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "sudo tee /etc/systemd/system/nats.service >/dev/null")
-	cmd.Stdin = strings.NewReader(service)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't start the server: %s", string(output))
+
+func validateClusterInput(meshName string, nodes []Node) error {
+	if meshName == "" {
+		return errors.New("Mesh name cannot be empty")
+	}
+	if !meshNamePattern.MatchString(meshName) {
+		return errors.New("Mesh name may only contain letters, digits and '-'")
+	}
+	if err := checkClusterSize(len(nodes)); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for _, node := range nodes {
+		if err := validateNodeHost(node.Host); err != nil {
+			return err
+		}
+		if seen[node.Host] {
+			return fmt.Errorf("Duplicate node in .gold: %s", node.Host)
+		}
+		seen[node.Host] = true
 	}
 	return nil
+}
+
+// ---- Node setup over SSH ----
+
+func checkSSH(node Node) error { return remote(node, "SSH connection", "true") }
+
+func createNatsDirectories(node Node) error {
+	return remote(node, "Creating the NATS directories", "sudo mkdir -p /etc/nats /var/log/nats "+natsStoreDir)
+}
+
+func deployNatsService(node Node) error {
+	return writeRemoteFile(node, natsServicePath, "0644", []byte(natsServiceUnit))
 }
 
 func configureNatsService(node Node) error {
-	commands := `
-set -e
-
-sudo systemctl daemon-reload
-sudo systemctl enable nats
-	`
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, commands)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't start the server: %s", string(output))
-	}
-	return nil
+	return remote(node, "Enabling NATS", "sudo systemctl daemon-reload && sudo systemctl enable nats")
 }
 
-func checkSSH(node Node) error {
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "true")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("SSH connection failed: %s", string(output))
+func deployConfig(node Node, conf string) error {
+	return writeRemoteFile(node, natsConfFile, "0644", []byte(conf))
+}
+
+func restartNatsServer(node Node) error {
+	return remote(node, "Restarting NATS", "sudo systemctl restart nats")
+}
+
+func stopNatsServer(node Node) error {
+	return remote(node, "Stopping NATS", "sudo systemctl stop nats")
+}
+
+func wipeNatsData(node Node) error {
+	return remote(node, "Removing the JetStream data", "sudo rm -rf "+natsStoreDir)
+}
+
+// removeNatsService disables NATS and removes its unit and config, so the
+// node does not crash-loop on its next boot.
+func removeNatsService(node Node) error {
+	return remote(node, "Removing the NATS service", fmt.Sprintf(
+		"sudo systemctl disable --now nats 2>/dev/null || true; sudo rm -f %s %s && sudo systemctl daemon-reload",
+		natsServicePath, natsConfFile))
+}
+
+// reloadNatsServer makes NATS re-read its config without a restart, then
+// checks that it did: NATS ignores a reload with a bad config and only says
+// so in its log, so "signal sent" is not enough.
+func reloadNatsServer(node Node, before time.Time) error {
+	if err := remote(node, "Reloading NATS", "sudo systemctl kill --signal=HUP nats"); err != nil {
+		return err
 	}
-	return nil
+	for attempt := 0; attempt < 10; attempt++ {
+		time.Sleep(time.Second)
+		if health := fetchNodeHealth(node); health.ConfigLoadTime.After(before) {
+			return nil
+		}
+	}
+	return fmt.Errorf("NATS on '%s' did not take the new config; check 'journalctl -u nats' on that node", node.Host)
 }
 
 func installNats(node Node) error {
@@ -179,126 +144,36 @@ func installNats(node Node) error {
 	if err != nil {
 		return err
 	}
-
 	binary, err := findNATSBinary(arch)
 	if err != nil {
 		return err
 	}
-
-	target := resolveSSHTarget(node)
-
-	cmd := exec.Command("ssh", target, "cat > /tmp/nats-server")
-
-	cmd.Stdin = bytes.NewReader(binary)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Failed copying NATS binary to '%s': %s", node.Host, strings.TrimSpace(string(output)))
+	// Written into place as root, never through /tmp.
+	if err := writeRemoteFile(node, natsInstallPath, "0755", binary); err != nil {
+		return err
 	}
-
-	commands := fmt.Sprintf(`
-set -e
-
-sudo install -m 0755 /tmp/nats-server %s
-rm -f /tmp/nats-server
-
-%s --version
-	`, natsInstallPath, natsInstallPath)
-
-	cmd = exec.Command("ssh", target, commands)
-	output, err = cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Failed to install NATS binary: %s", string(output))
-	}
-	return nil
+	return remote(node, "Checking the NATS binary", natsInstallPath+" --version")
 }
 
+// provisionNode installs NATS and its service. Safe to run again on a node
+// that is already provisioned.
 func provisionNode(node Node) error {
 	if err := checkSSH(node); err != nil {
-		return fmt.Errorf("Cannot connect to node '%s': %w", node.Host, err)
+		return err
 	}
 	if err := checkGoldilocksInstalled(node); err != nil {
 		return err
 	}
-
 	if err := installNats(node); err != nil {
 		return fmt.Errorf("Failed installing NATS on '%s': %w", node.Host, err)
 	}
-
 	if err := createNatsDirectories(node); err != nil {
-		return fmt.Errorf("Failed creating NATS directories on '%s': %w", node.Host, err)
+		return err
 	}
-
 	if err := deployNatsService(node); err != nil {
-		return fmt.Errorf("Failed deploying NATS service on '%s': %w", node.Host, err)
+		return err
 	}
-
-	if err := configureNatsService(node); err != nil {
-		return fmt.Errorf("Failed configuring NATS service on '%s': %w", node.Host, err)
-	}
-
-	return nil
-}
-
-func deployConfig(node Node, conf string) error {
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "sudo tee /etc/nats/nats.conf")
-	cmd.Stdin = strings.NewReader(conf)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Deployment failed: %s", string(output))
-	}
-	return nil
-}
-
-func startNatsServer(node Node) error {
-	target := resolveSSHTarget(node)
-	commands := `
-	sudo systemctl start nats
-	`
-	cmd := exec.Command("ssh", target, commands)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't start the server: %s", string(output))
-	}
-	return nil
-}
-
-func restartNatsServer(node Node) error {
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "sudo systemctl restart nats")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't restart the server: %s", string(output))
-	}
-	return nil
-}
-
-func stopNatsServer(node Node) error {
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "sudo systemctl stop nats")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't stop the server: %s", string(output))
-	}
-	return nil
-}
-
-func wipeNatsData(node Node) error {
-	if out, err := runSSH(node, "sudo rm -rf "+natsStoreDir, nil); err != nil {
-		return fmt.Errorf("Couldn't remove the JetStream data on '%s': %s", node.Host, out)
-	}
-	return nil
-}
-
-func removeNatsConfig(node Node) error {
-	target := resolveSSHTarget(node)
-	cmd := exec.Command("ssh", target, "sudo rm -f /etc/nats/nats.conf")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("Couldn't remove NATS configuration: %s", string(output))
-	}
-	return nil
+	return configureNatsService(node)
 }
 
 func generateNatsConf(meshName string, currentNode Node, allNodes []Node) string {
@@ -308,7 +183,6 @@ func generateNatsConf(meshName string, currentNode Node, allNodes []Node) string
 			continue
 		}
 		routes = append(routes, fmt.Sprintf("nats://%s:6222", node.Host))
-
 	}
 	return fmt.Sprintf(`
 server_name: "%[1]s"
@@ -349,38 +223,122 @@ cluster {
 `, currentNode.Host, meshName, strings.Join(routes, ","), natsStoreDir, natsCertFile, natsKeyFile, natsCAFile)
 }
 
+// ---- .gold ----
+
 func loadGoldConfig(path string) (*GoldilocksConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot read .gold file: %w", err)
 	}
 	var config GoldilocksConfig
-
-	err = yaml.Unmarshal(data, &config)
-	if err != nil {
+	if err := yaml.Unmarshal(data, &config); err != nil {
 		return nil, fmt.Errorf("Error parsing .gold file: %w", err)
 	}
-
 	if config.Cluster == "" {
-		return nil, errors.New(
-			"Cluster name missing in .gold file",
-		)
+		return nil, errors.New("Cluster name missing in .gold file")
 	}
-
 	if len(config.Nodes) == 0 {
-		return nil, errors.New(
-			"No nodes listed in .gold. To create a mesh, use 'goldilocks cluster-init'",
-		)
+		return nil, errors.New("No nodes listed in .gold: add the mesh's hosts under NODES")
 	}
-
+	// Hosts end up in SSH commands: check them before anything uses them.
+	for _, host := range config.Nodes {
+		if err := validateNodeHost(host); err != nil {
+			return nil, fmt.Errorf(".gold: %w", err)
+		}
+	}
 	return &config, nil
 }
 
-func deployMesh(meshName string, nodesList []Node, restart bool) error {
-	for _, node := range nodesList {
-		conf := generateNatsConf(meshName, node, nodesList)
-		err := deployConfig(node, conf)
-		if err != nil {
+// updateGoldNodes rewrites only the NODES list of .gold. Comments, key
+// order, INJECT and the comment on any node that stays are kept; YAML
+// re-encoding may drop blank lines.
+func updateGoldNodes(path string, hosts []string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("Cannot read .gold: %w", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("Cannot read .gold: %w", err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("Cannot parse .gold: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return errors.New(".gold is not a YAML map")
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "NODES" {
+			continue
+		}
+		old := root.Content[i+1]
+		kept := make(map[string]*yaml.Node, len(old.Content))
+		for _, item := range old.Content {
+			kept[item.Value] = item
+		}
+		seq := &yaml.Node{
+			Kind: yaml.SequenceNode, Tag: "!!seq", Style: old.Style,
+			HeadComment: old.HeadComment, LineComment: old.LineComment, FootComment: old.FootComment,
+		}
+		for _, host := range hosts {
+			item, ok := kept[host]
+			if !ok {
+				item = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: host}
+			}
+			seq.Content = append(seq.Content, item)
+		}
+		root.Content[i+1] = seq
+
+		var out bytes.Buffer
+		enc := yaml.NewEncoder(&out)
+		enc.SetIndent(2)
+		if err := enc.Encode(&doc); err != nil {
+			return err
+		}
+		if err := enc.Close(); err != nil {
+			return err
+		}
+		return durable.WriteFile(path, out.Bytes(), info.Mode().Perm())
+	}
+	return errors.New(".gold has no NODES key")
+}
+
+// ---- Deploying and connecting ----
+
+// deployMesh writes every node's config, then puts it into effect: nodes in
+// start are (re)started, and every other node reloads its config in place.
+func deployMesh(meshName string, nodes, start []Node) error {
+	starting := make(map[string]bool, len(start))
+	for _, node := range start {
+		starting[node.Host] = true
+	}
+
+	// Every node must run this goldilocks version: deploys rely on its
+	// nats-auth and node-health.
+	for _, node := range nodes {
+		if err := checkGoldilocksInstalled(node); err != nil {
+			return err
+		}
+	}
+
+	// A node that is reloaded must already be running. Note when it last
+	// loaded its config, to check below that the reload took effect.
+	loadedAt := make(map[string]time.Time)
+	for _, node := range nodes {
+		if starting[node.Host] {
+			continue
+		}
+		health := fetchNodeHealth(node)
+		if !health.NATSHealthy {
+			return fmt.Errorf("NATS is not running on '%s' (%s). Start it, or remove the node with kill-nodes first", node.Host, health.Error)
+		}
+		loadedAt[node.Host] = health.ConfigLoadTime
+	}
+
+	for _, node := range nodes {
+		if err := deployConfig(node, generateNatsConf(meshName, node, nodes)); err != nil {
 			return fmt.Errorf("Goldilocks config deployment failed on %s: %w", node.Host, err)
 		}
 		if out, err := runSSH(node, fmt.Sprintf("sudo %s nats-auth %s", goldilocksInstallPath, meshName), nil); err != nil {
@@ -388,17 +346,15 @@ func deployMesh(meshName string, nodesList []Node, restart bool) error {
 		}
 	}
 
-	for _, node := range nodesList {
-		if restart {
-			err := restartNatsServer(node)
-			if err != nil {
-				return fmt.Errorf("Goldilocks server cannot restart on '%s': %w", node.Host, err)
+	for _, node := range nodes {
+		if starting[node.Host] {
+			if err := restartNatsServer(node); err != nil {
+				return fmt.Errorf("Goldilocks server cannot start on '%s': %w", node.Host, err)
 			}
-		} else {
-			err := startNatsServer(node)
-			if err != nil {
-				return fmt.Errorf("Goldilocks server can't be started on '%s': %w", node.Host, err)
-			}
+			continue
+		}
+		if err := reloadNatsServer(node, loadedAt[node.Host]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -418,11 +374,9 @@ func dialMesh(config *GoldilocksConfig) (*nats.Conn, error) {
 		servers = append(servers, fmt.Sprintf("tls://%s", node))
 	}
 	nc, err := nats.Connect(strings.Join(servers, ","), nats.Secure(tlsConfig))
-
 	if err != nil {
 		return nil, fmt.Errorf("Failed connecting to Cluster '%s': %w", config.Cluster, err)
 	}
-
 	return nc, nil
 }
 
@@ -431,7 +385,6 @@ func connectMesh(mesh string) (*nats.Conn, *GoldilocksConfig, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-
 	if mesh != config.Cluster {
 		return nil, nil, fmt.Errorf("Cluster mismatch, killing operation: .gold is configured for '%s', but requested for '%s'", config.Cluster, mesh)
 	}
@@ -439,18 +392,32 @@ func connectMesh(mesh string) (*nats.Conn, *GoldilocksConfig, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return nc, config, err
+	return nc, config, nil
 }
 
-func InvokeClusterInit(meshName string, nodesList []Node) (string, error) {
-	err := validateClusterInput(meshName, nodesList)
-	if err != nil {
-		return "", fmt.Errorf("Error encountered while validating the mesh topology: %w", err)
-	}
+// ---- cluster-init ----
 
+func InvokeClusterInit(meshName, sshUser string) (string, error) {
+	config, err := loadGoldConfig(".gold")
+	if err != nil {
+		return "", err
+	}
+	if config.Cluster != meshName {
+		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', requested '%s'", config.Cluster, meshName)
+	}
+	nodesList := meshNodes(config.Nodes, sshUser)
+	if err := validateClusterInput(meshName, nodesList); err != nil {
+		return "", fmt.Errorf("Invalid mesh in .gold: %w", err)
+	}
+	// Check every node before changing any of them.
+	for _, node := range nodesList {
+		if err := checkNodeUnused(node); err != nil {
+			return "", err
+		}
+	}
 	for _, node := range nodesList {
 		if err := provisionNode(node); err != nil {
-			return "", fmt.Errorf("Failed provisioning for node '%s': '%s'", node.Host, err)
+			return "", fmt.Errorf("Failed provisioning node '%s': %w", node.Host, err)
 		}
 	}
 
@@ -469,10 +436,6 @@ func InvokeClusterInit(meshName string, nodesList []Node) (string, error) {
 	lockedCAKey, err := ca.lock(masterKey, version, meshName)
 	if err != nil {
 		return "", err
-	}
-	err = deployMesh(meshName, nodesList, false)
-	if err != nil {
-		return "", fmt.Errorf("Cannot deploy the current mesh topology: %w", err)
 	}
 
 	caPath, pinCreated, err := pinMeshCA(meshName, ca.certPEM)
@@ -493,18 +456,20 @@ func InvokeClusterInit(meshName string, nodesList []Node) (string, error) {
 			return "", fmt.Errorf("Cannot install TLS certificates: %w", err)
 		}
 	}
-
-	err = deployMesh(meshName, nodesList, false)
-	if err != nil {
+	// Every node is (re)started: on a retry NATS may still be running with
+	// the certificates of the failed attempt.
+	if err := deployMesh(meshName, nodesList, nodesList); err != nil {
 		return "", fmt.Errorf("Cannot deploy the current mesh topology: %w", err)
 	}
 
+	// From here on the key may be sealed on some nodes: every failure must
+	// print the backup, or the key is lost.
 	keySealed = true
 	if err := activateNodes(meshName, nodesList, masterKey, version); err != nil {
-		return "", fmt.Errorf("Cannot activate the nodes: %w", err)
+		return "", initIncomplete(masterKey, version, fmt.Errorf("Cannot activate the nodes: %w", err))
 	}
 
-	nc, _, err := connectMesh(meshName)
+	nc, err := dialMesh(config)
 	if err != nil {
 		return "", initIncomplete(masterKey, version, err)
 	}
@@ -563,305 +528,232 @@ MASTER KEY BACKUP (store it offline, it will not be shown again):
     %s`, cause, formatKeyBackup(masterKey, version))
 }
 
-func updateGoldConfig(path string, config *GoldilocksConfig) error {
-	data, err := yaml.Marshal(config)
-	if err != nil {
-		return fmt.Errorf("Failed to marshal gold config: %w", err)
-	}
+// ---- add-nodes, kill-nodes, cluster-decimate ----
 
-	err = os.WriteFile(path, data, 0644)
-	if err != nil {
-		return fmt.Errorf("Failed writing to gold file: %w", err)
-	}
-	return nil
-}
-
-func handleNodeAddition(meshName string, newNodes []Node, masterKey []byte, version uint32) (string, error) {
+func handleNodeAddition(meshName string, newNodes []Node, masterKey []byte, version uint32, sshUser string) (string, error) {
 	config, err := loadGoldConfig(".gold")
 	if err != nil {
 		return "", fmt.Errorf("Issue with the .gold file: %w", err)
 	}
-
 	if config.Cluster != meshName {
 		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', requested '%s'", config.Cluster, meshName)
 	}
 
-	nodes, err := nodesAfterAdding(config.Nodes, newNodes)
+	existing := meshNodes(config.Nodes, sshUser)
+	nodes, err := nodesAfterAdding(existing, newNodes)
 	if err != nil {
 		return "", err
 	}
-	existingNodes := make([]Node, 0, len(config.Nodes))
-
-	for _, host := range config.Nodes {
-		existingNodes = append(existingNodes, Node{Host: host})
-	}
-	caPEM, lockedCAKey, err := fetchMeshCA(existingNodes)
+	caPEM, lockedCAKey, err := fetchMeshCA(existing)
 	if err != nil {
 		return "", err
 	}
-
-	if _, _, err := pinMeshCA(meshName, caPEM); err != nil {
-		return "", err
+	// Check every new node before changing any of them.
+	for _, newNode := range newNodes {
+		if err := checkNodeJoinable(newNode, caPEM); err != nil {
+			return "", err
+		}
 	}
+	// Unlock first: it proves this CA belongs to this master key before we pin it.
 	ca, err := unlockMeshCA(caPEM, lockedCAKey, masterKey, version, meshName)
 	if err != nil {
 		return "", err
 	}
 	defer ca.wipe()
+	if _, _, err := pinMeshCA(meshName, caPEM); err != nil {
+		return "", err
+	}
 
 	for _, newNode := range newNodes {
-		if err := checkGoldilocksInstalled(newNode); err != nil {
-			return "", err
+		if err := provisionNode(newNode); err != nil {
+			return "", fmt.Errorf("Failed provisioning node '%s': %w", newNode.Host, err)
 		}
-		ready, err := nodeReady(newNode)
-		if err != nil {
-			return "", fmt.Errorf("Failed checking node '%s': %w", newNode.Host, err)
-		}
-
-		if !ready {
-			if err := provisionNode(newNode); err != nil {
-				return "", fmt.Errorf("Failed provisioning node '%s': %w", newNode.Host, err)
-			}
-		}
-
 		if err := certifyNode(newNode, ca, lockedCAKey); err != nil {
 			return "", fmt.Errorf("Cannot install TLS certificates: %w", err)
 		}
 	}
 
-	err = deployMesh(meshName, nodes, true)
-	if err != nil {
+	// New nodes start; the existing ones reload and route to them.
+	if err := deployMesh(meshName, nodes, newNodes); err != nil {
 		return "", fmt.Errorf("Error deploying the mesh with new topology: %w", err)
 	}
-	if err := activateNodes(meshName, newNodes, masterKey, version); err != nil { // NEW
+	if err := activateNodes(meshName, newNodes, masterKey, version); err != nil {
 		return "", fmt.Errorf("Cannot activate the new nodes: %w", err)
 	}
-	updatedNodes := make([]string, 0, len(nodes))
-	for _, node := range nodes {
-		updatedNodes = append(updatedNodes, node.Host)
-	}
 
-	config.Nodes = updatedNodes
-	err = updateGoldConfig(".gold", config)
-	if err != nil {
-		return "", fmt.Errorf("Cannot update the .gold file with new topology: %w", err)
+	if err := updateGoldNodes(".gold", nodeHosts(nodes)); err != nil {
+		return "", fmt.Errorf("The nodes were added, but .gold could not be updated: %w. Add %v under NODES yourself", err, nodeHosts(newNodes))
 	}
-	return fmt.Sprintf("Nodes attached to cluster: '%s'\n .gold file updated with new topology", meshName), nil
+	return fmt.Sprintf("Nodes %v attached to mesh '%s'; .gold updated.", nodeHosts(newNodes), meshName), nil
 }
 
-func handleNodeKilling(meshName string, oldNodes []Node) (string, error) {
+func handleNodeKilling(meshName string, oldNodes []Node, sshUser string) (string, error) {
 	config, err := loadGoldConfig(".gold")
 	if err != nil {
 		return "", fmt.Errorf("Issue with the .gold file: %w", err)
 	}
-
 	if config.Cluster != meshName {
 		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', requested '%s'", config.Cluster, meshName)
 	}
 
-	nodes, err := nodesAfterRemoving(meshName, config.Nodes, oldNodes)
+	remaining, err := nodesAfterRemoving(meshName, meshNodes(config.Nodes, sshUser), oldNodes)
 	if err != nil {
 		return "", err
 	}
 
-	err = deployMesh(meshName, nodes, true)
-	if err != nil {
+	// 1. The remaining nodes stop routing to the old ones.
+	if err := deployMesh(meshName, remaining, nil); err != nil {
 		return "", fmt.Errorf("Error deploying the mesh with new topology: %w", err)
 	}
 
+	// 2. Stop NATS on the old nodes. A node that does not answer is skipped
+	//    and reported: it is down, which is often why it is being removed.
+	var problems []nodeProblem
+	var reachable []Node
 	for _, node := range oldNodes {
-		err := stopNatsServer(node)
-		if err != nil {
-			return "", fmt.Errorf("Failed to stop the removed node:%s: %w", node.Host, err)
+		if err := withRetry(func() error { return stopNatsServer(node) }); err != nil {
+			problems = append(problems, nodeProblem{host: node.Host, step: "stopping NATS", err: err})
+			continue
 		}
-		if err := removeWorkerAndKeys(node); err != nil {
-			return "", err
-		}
-		if err := wipeNatsData(node); err != nil {
-			return "", err
+		reachable = append(reachable, node)
+	}
+
+	// 3. JetStream forgets the old nodes, so they stop counting as voters.
+	//    This goes through a remaining node, so it works for dead nodes too.
+	for _, node := range oldNodes {
+		if err := removeJetStreamPeer(remaining, node.Host); err != nil {
+			return "", fmt.Errorf("%w\n\nThe other nodes no longer route to '%s', but JetStream still counts it as a member. "+
+				"Fix the cause and run kill-nodes again; .gold was not changed.%s", err, node.Host, formatProblems(problems))
 		}
 	}
 
-	updatedNodes := make([]string, 0, len(nodes))
-	for _, node := range nodes {
-		updatedNodes = append(updatedNodes, node.Host)
+	// 4. Wipe the old nodes that answered.
+	for _, node := range reachable {
+		if p := teardownNode(node); p != nil {
+			problems = append(problems, *p)
+		}
 	}
 
-	config.Nodes = updatedNodes
-	err = updateGoldConfig(".gold", config)
-	if err != nil {
-		return "", fmt.Errorf("Cannot update the .gold file with new topology: %w", err)
+	if err := updateGoldNodes(".gold", nodeHosts(remaining)); err != nil {
+		return "", fmt.Errorf("The nodes were removed, but .gold could not be updated: %w. Remove %v from NODES yourself%s",
+			err, nodeHosts(oldNodes), formatProblems(problems))
 	}
-	return fmt.Sprintf("Nodes:'%s' severed from the cluster: '%s'\n .gold file updated with new topology", oldNodes, meshName), nil
+
+	msg := fmt.Sprintf("Nodes %v removed from mesh '%s'; .gold updated.\n"+
+		"Vaults created with --replicas 1 whose only copy was on these nodes are gone. "+
+		"JetStream places the missing copies of other vaults on the remaining nodes where it can.",
+		nodeHosts(oldNodes), meshName)
+	if len(problems) > 0 {
+		return msg + formatProblems(problems), errNodesSkipped
+	}
+	return msg, nil
 }
 
-func handleClusterMorph(meshName string, UpNodes NodeSwitch) (string, error) {
+func handleClusterDecimate(meshName string, force bool, sshUser string) (string, error) {
 	config, err := loadGoldConfig(".gold")
 	if err != nil {
 		return "", fmt.Errorf("Issue with the .gold file: %w", err)
 	}
-
 	if config.Cluster != meshName {
 		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', requested '%s'", config.Cluster, meshName)
 	}
-
-	desiredNodes, err := nodesAfterReplacing(meshName, config.Nodes, UpNodes)
-	if err != nil {
-		return "", err
-	}
-	err = deployMesh(meshName, desiredNodes, true)
-	if err != nil {
-		return "", fmt.Errorf("Error deploying the mesh with new topology: %w", err)
+	if !force && !confirmTermination(meshName) {
+		return "", errors.New("Cluster termination cancelled by the user.")
 	}
 
-	err = stopNatsServer(Node{Host: UpNodes.Old})
-	if err != nil {
-		return "", fmt.Errorf("Failed to stop the removed node:%s: %w", UpNodes.Old, err)
-	}
-
-	if err := removeWorkerAndKeys(Node{Host: UpNodes.Old}); err != nil {
-		return "", err
-	}
-	if err := wipeNatsData(Node{Host: UpNodes.Old}); err != nil {
-		return "", err
-	}
-
-	updatedNodes := make([]string, 0, len(desiredNodes))
-	for _, node := range desiredNodes {
-		updatedNodes = append(updatedNodes, node.Host)
-	}
-
-	config.Nodes = updatedNodes
-	err = updateGoldConfig(".gold", config)
-	if err != nil {
-		return "", fmt.Errorf("Cannot update the .gold file with new topology: %w", err)
-	}
-	return fmt.Sprintf("Old Nodes severed from the cluster: '%s'\n .gold file updated with new topology", meshName), nil
-}
-
-func handleClusterDecimate(meshName string, force bool) (string, error) {
-	config, err := loadGoldConfig(".gold")
-	if err != nil {
-		return "", fmt.Errorf("Issue with the .gold file: %w", err)
-	}
-
-	if config.Cluster != meshName {
-		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', requested '%s'", config.Cluster, meshName)
-	}
-	if len(config.Nodes) == 0 {
-		return "", errors.New("Nodes absent in the .gold file")
-	}
-
-	if !force {
-		if !confirmTermination(meshName) {
-			return "", errors.New("Cluster termination cancelled by the user.")
+	var problems []nodeProblem
+	for _, node := range meshNodes(config.Nodes, sshUser) {
+		if p := teardownNode(node); p != nil {
+			problems = append(problems, *p)
 		}
 	}
 
-	nodes := make([]Node, 0)
-	for _, node := range config.Nodes {
-		nodes = append(nodes, Node{Host: node})
-	}
-
-	for _, node := range nodes {
-		if err := removeWorkerAndKeys(node); err != nil { // NEW
-			return "", err
-		}
-		err := stopNatsServer(node)
-		if err != nil {
-			return "", fmt.Errorf("Failed to stop the removed node:%s: %w", node.Host, err)
-		}
-
-		if err := wipeNatsData(node); err != nil {
-			return "", err
-		}
-
-		err = removeNatsConfig(node)
-		if err != nil {
-			return "", fmt.Errorf("Failed to remove the conf file for node '%s': %w", node.Host, err)
-		}
-	}
-
+	msg := fmt.Sprintf("Cluster '%s' decimated. .gold was left as it is; reuse it for a new cluster-init or delete it.", meshName)
 	if err := unpinMeshCA(meshName); err != nil {
-		return "", fmt.Errorf("Cluster '%s' decimated, but its CA could not be unpinned on this machine: %w", meshName, err)
+		msg += fmt.Sprintf("\nThe mesh CA could not be unpinned on this machine: %v", err)
 	}
-
-	return fmt.Sprintf("Cluster: '%s' decimation successful.", meshName), nil
+	if err := iam.DeleteToken(meshName); err != nil {
+		msg += fmt.Sprintf("\nThe saved access token could not be deleted: %v", err)
+	}
+	if len(problems) > 0 {
+		return msg + formatProblems(problems), errNodesSkipped
+	}
+	return msg, nil
 }
+
+// activateNodes seals the master key into each node's TPM and starts its agent.
+func activateNodes(meshName string, nodes []Node, masterKey []byte, version uint32) error {
+	for _, node := range nodes {
+		if err := importMasterKeyOnNode(node, masterKey, version); err != nil {
+			return err
+		}
+		if err := deployAgentService(node, meshName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- Health ----
 
 func getMonitoringEndpoint(client http.Client, url string, target interface{}) error {
 	resp, err := client.Get(url)
 	if err != nil {
 		return err
 	}
-
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("Error when reaching the URL: '%s': %v", url, resp.StatusCode)
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(target); err != nil {
-		return err
-	}
-	return nil
+	return json.NewDecoder(resp.Body).Decode(target)
 }
 
 func getNodeHealth(host string) NodeHealth {
 	result := NodeHealth{Host: host}
-
 	baseURL := fmt.Sprintf("http://%s:8222", host)
-
 	client := http.Client{Timeout: 5 * time.Second}
 
 	var varz struct {
-		ServerId string `json:"server_id"`
+		ServerID       string    `json:"server_id"`
+		ConfigLoadTime time.Time `json:"config_load_time"`
 	}
-
 	if err := getMonitoringEndpoint(client, baseURL+"/varz", &varz); err != nil {
 		result.Error = fmt.Sprintf("NATS health check failed: %v", err)
 		return result
 	}
-	result.ServerID = varz.ServerId
+	result.ServerID = varz.ServerID
+	result.ConfigLoadTime = varz.ConfigLoadTime
 	result.NATSHealthy = true
 
 	var routez struct {
-		NumRoutes int `json:"num_routes"`
-		Routes    []struct {
+		Routes []struct {
 			RemoteID string `json:"remote_id"`
 		} `json:"routes"`
 	}
-
 	if err := getMonitoringEndpoint(client, baseURL+"/routez", &routez); err != nil {
 		result.Error = fmt.Sprintf("Routes health check failed: %v", err)
 		return result
 	}
-	result.NumRoutes = routez.NumRoutes
-
+	// Route pooling opens several routes per peer: count each peer once.
 	connectedServers := make(map[string]struct{})
 	for _, route := range routez.Routes {
 		connectedServers[route.RemoteID] = struct{}{}
 	}
-
-	for serverId := range connectedServers {
-		result.ConnectedServerIDS = append(result.ConnectedServerIDS, serverId)
+	for serverID := range connectedServers {
+		result.ConnectedServerIDS = append(result.ConnectedServerIDS, serverID)
 	}
-
 	result.RoutesHealthy = true
 
 	var jetz map[string]interface{}
-
 	if err := getMonitoringEndpoint(client, baseURL+"/jsz", &jetz); err != nil {
 		result.Error = fmt.Sprintf("Jetstream health check failed: %v", err)
 		return result
 	}
-
 	result.JetstreamHealthy = true
 
 	result.Healthy = result.NATSHealthy && result.JetstreamHealthy && result.RoutesHealthy
-
 	return result
-
 }
 
 func localNodeHealthJSON() string {
@@ -882,44 +774,23 @@ func fetchNodeHealth(node Node) NodeHealth {
 	return health
 }
 
-// activateNodes seals the master key into each node's TPM and starts its agent.
-func activateNodes(meshName string, nodes []Node, masterKey []byte, version uint32) error {
-	for _, node := range nodes {
-		if err := importMasterKeyOnNode(node, masterKey, version); err != nil {
-			return err
-		}
-		if err := deployAgentService(node, meshName); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func invokeClusterHealth(meshName string) (string, error) {
-	var output strings.Builder
+func invokeClusterHealth(meshName, sshUser string) (string, error) {
 	config, err := loadGoldConfig(".gold")
 	if err != nil {
-		return "", fmt.Errorf("Couldn't load the .gold file exited with error: %w", err)
+		return "", fmt.Errorf("Couldn't load the .gold file: %w", err)
 	}
 	if config.Cluster != meshName {
 		return "", fmt.Errorf("Cluster mismatch: .gold has '%s', invoked for '%s'", config.Cluster, meshName)
 	}
 
-	if len(config.Nodes) == 0 {
-		return "", errors.New("Length of the nodes cannot be zero. Nodes are expected in the .gold")
-	}
-
 	results := make([]NodeHealth, 0, len(config.Nodes))
 	clusterHealthy := true
-	for _, host := range config.Nodes {
-		node := Node{Host: host}
+	for _, node := range meshNodes(config.Nodes, sshUser) {
 		health := fetchNodeHealth(node)
-
 		results = append(results, health)
 		if !health.Healthy {
 			clusterHealthy = false
 		}
-
 	}
 
 	expectedPeers := len(config.Nodes) - 1
@@ -931,15 +802,11 @@ func invokeClusterHealth(meshName string) (string, error) {
 		}
 	}
 
-	status := "HEALTHY"
-	if !clusterHealthy {
-		status = "UNHEALTHY"
-	}
-	fmt.Fprintf(&output, "Cluster: %s\nStatus: %s\nNodes: %d\n\n", meshName, status, len(results))
+	var output strings.Builder
+	fmt.Fprintf(&output, "Cluster: %s\nStatus: %s\nNodes: %d\n\n", meshName, healthStatus(clusterHealthy), len(results))
 	for _, health := range results {
 		output.WriteString(formatNodeHealth(health, expectedPeers))
 		output.WriteString("\n")
 	}
-
 	return output.String(), nil
 }

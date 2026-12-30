@@ -23,6 +23,7 @@ const (
 	workerLocalNATS = "tls://127.0.0.1:4222" // the worker talks to its own node's NATS
 	workerQueue     = "goldilocks-workers"   // each request goes to exactly one worker
 	workerTimeout   = 10 * time.Second
+	clientTimeout   = 15 * time.Second
 
 	opSet               = iam.ActSet
 	opGet               = iam.ActGet
@@ -39,6 +40,7 @@ const (
 	opRevokePermissions = "revoke-permissions"
 	opWhoAmI            = "whoami"
 	opBootstrap         = "bootstrap"
+	opListRoles         = "list-roles"
 )
 
 type masterKeys struct {
@@ -270,7 +272,7 @@ func serveAgent(nc *nats.Conn, js jetstream.JetStream, mesh string, keys *master
 			if r.Config == nil {
 				return workerResponse{}, errors.New("Missing vault configuration")
 			}
-			if err := validateReplicas(r.Config.Replicas); err != nil {
+			if err := r.Config.validate(); err != nil {
 				return workerResponse{}, err
 			}
 			msg, err := handleCreateVault(js, ctx, r.Config.keyValueConfig(vaultBucketName(mesh, r.Vault)))
@@ -342,24 +344,29 @@ func serveAgent(nc *nats.Conn, js jetstream.JetStream, mesh string, keys *master
 			}
 			return workerResponse{Message: "Access control initialized"}, nil
 		}},
+
+		opListRoles: {action: iam.ActListVaults, meshWide: true, run: func(ctx context.Context, _ string, r workerRequest) (workerResponse, error) {
+			desc, err := authz.ListRoles(ctx)
+			return workerResponse{Message: desc}, err
+		}},
 	}
 
 	for op, spec := range ops {
 		op, spec := op, spec // each subscription needs its own copy (pre-Go 1.22 loop semantics)
 		_, err := nc.QueueSubscribe(workerSubject(mesh, op), workerQueue, func(m *nats.Msg) {
-		var rk struct {
-			ReplyKey []byte `json:"reply_key"`
-		}
-		if json.Unmarshal(m.Data, &rk) != nil || len(rk.ReplyKey) != replyKeySize {
-			_ = m.Respond(unsealedError("Request has no valid reply key; update goldilocks on this machine"))
-			return
-		}
-		resp := handleWorkerRequest(authz, op, spec, m.Data)
-		_ = m.Respond(sealWorkerReply(m.Data, resp))
-		
+			var rk struct {
+				ReplyKey []byte `json:"reply_key"`
+			}
+			if json.Unmarshal(m.Data, &rk) != nil || len(rk.ReplyKey) != replyKeySize {
+				_ = m.Respond(unsealedError("Request has no valid reply key; update goldilocks on this machine"))
+				return
+			}
+			resp := handleWorkerRequest(authz, op, spec, m.Data)
+			_ = m.Respond(sealWorkerReply(m.Data, resp))
+
 		})
-	if err != nil {
-		return fmt.Errorf("Cannot subscribe to '%s': %w", op, err)
+		if err != nil {
+			return fmt.Errorf("Cannot subscribe to '%s': %w", op, err)
 		}
 	}
 	return nil
@@ -385,7 +392,7 @@ func requestWorker(nc *nats.Conn, ctx context.Context, mesh, subject string, req
 	if err != nil {
 		return workerResponse{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, workerTimeout)
+	ctx, cancel := context.WithTimeout(ctx, clientTimeout)
 	defer cancel()
 
 	msg, err := nc.RequestWithContext(ctx, subject, data)
@@ -474,5 +481,10 @@ func workerRemoveRole(nc *nats.Conn, ctx context.Context, mesh, user, role, scop
 
 func workerAddRole(nc *nats.Conn, ctx context.Context, mesh, user, role, scope string) (string, error) {
 	resp, err := callAgent(nc, ctx, mesh, opAddRole, workerRequest{Subject: user, Role: role, Scope: scope})
+	return resp.Message, err
+}
+
+func workerListRoles(nc *nats.Conn, ctx context.Context, mesh string) (string, error) {
+	resp, err := callAgent(nc, ctx, mesh, opListRoles, workerRequest{})
 	return resp.Message, err
 }

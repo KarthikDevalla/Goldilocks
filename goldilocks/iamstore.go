@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go/jetstream"
 	"goldilocks/iam"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (

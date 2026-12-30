@@ -1,9 +1,12 @@
+// Package iam decides who may do what on a mesh: users and their access
+// tokens, roles, and per-vault permissions, checked by the workers.
 package iam
 
-// Unauthorized Access:Requires elevated privileges to touch this entity
-
-// Policies say what can be done: [who, vault, action]. The “who” can be a role or a user.
-// Groupings say who has which role: [user, role, vault]. They connect a user to a role.
+// Access tokens: how users prove who they are to the workers.
+//
+// A token is "gldlks_" followed by 64 hex characters (32 random bytes). The
+// identity store keeps only its SHA-256; the user keeps the token itself,
+// in GOLDILOCKS_TOKEN or in a file written by 'goldilocks set-seed'.
 
 import (
 	"crypto/rand"
@@ -15,6 +18,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"goldilocks/durable"
 )
 
 const (
@@ -23,29 +28,22 @@ const (
 )
 
 var (
-	tokenPattern    = regexp.MustCompile(`^gldlks_[0-9a-f]{64}$`)
-	meshNamePattern = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	tokenPattern    = regexp.MustCompile(`^` + tokenPrefix + `[0-9a-f]{64}$`)
+	meshNamePattern = regexp.MustCompile(`^[A-Za-z0-9-]+$`) // must match the one in package main
 )
 
-func generateAuthToken() (string, error) {
+// NewToken returns a fresh random access token.
+func NewToken() (string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
-	return "gldlks_" + hex.EncodeToString(raw), nil
-}
-
-func HandleSeeding() (string, error) {
-	return "Seeding successful.", nil
+	return tokenPrefix + hex.EncodeToString(raw), nil
 }
 
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
-}
-
-func NewToken() (string, error) {
-	return generateAuthToken()
 }
 
 func ValidateTokenFormat(token string) error {
@@ -78,24 +76,7 @@ func SaveToken(mesh, token string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	tmp := path + ".tmp"
-	os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.Write([]byte(token + "\n")); err != nil {
-		f.Close()
-		return "", err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := durable.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -118,4 +99,16 @@ func LoadToken(mesh string) (string, error) {
 	}
 	token := strings.TrimSpace(string(data))
 	return token, ValidateTokenFormat(token)
+}
+
+// DeleteToken removes the saved token for a mesh, if there is one.
+func DeleteToken(mesh string) error {
+	path, err := TokenPath(mesh)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }

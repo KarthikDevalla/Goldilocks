@@ -1,3 +1,5 @@
+// Package iam decides who may do what on a mesh: users and their access
+// tokens, roles, and per-vault permissions, checked by the workers.
 package iam
 
 // Server-side RBAC. Runs inside the worker (thread-genesis), which is the only
@@ -83,6 +85,7 @@ type User struct {
 type State struct {
 	Version   int             `json:"version"`
 	Users     map[string]User `json:"users"`
+	Roles     []string        `json:"roles"`     // role names; never shared with a user
 	Policies  [][]string      `json:"policies"`  // p = sub, vault, act
 	Groupings [][]string      `json:"groupings"` // g = user, role, vault-scope
 }
@@ -110,9 +113,12 @@ func newEnforcer(st *State) (*casbin.Enforcer, error) {
 	}
 	return e, nil
 }
-
 func (st *State) clone() *State {
-	c := &State{Version: st.Version, Users: make(map[string]User, len(st.Users))}
+	c := &State{
+		Version: st.Version,
+		Users:   make(map[string]User, len(st.Users)),
+		Roles:   append([]string(nil), st.Roles...),
+	}
 	for k, v := range st.Users {
 		c.Users[k] = v
 	}
@@ -138,12 +144,13 @@ func (st *State) userForToken(token string) string {
 	return ""
 }
 
-func isRole(e *casbin.Enforcer, st *State, name string) bool {
-	if _, user := st.Users[name]; user {
-		return false
+func isRole(st *State, name string) bool {
+	for _, r := range st.Roles {
+		if r == name {
+			return true
+		}
 	}
-	rules, _ := e.GetFilteredPolicy(0, name)
-	return len(rules) > 0
+	return false
 }
 
 // requireAdminLeft refuses changes that would leave nobody able to manage IAM.
@@ -156,20 +163,8 @@ func requireAdminLeft(e *casbin.Enforcer, st *State) error {
 	return errors.New("Refusing change: it would leave the mesh without any user who can manage IAM")
 }
 
-// Bootstrap writes the initial identity state: the built-in roles plus a root
-// user bound to admin on every vault. It returns root's token.
-
-func Bootstrap(ctx context.Context, store Store, rootUser string) (string, error) {
-	token, err := generateAuthToken()
-	if err != nil {
-		return "", err
-	}
-	if err := BootstrapWithToken(ctx, store, rootUser, token); err != nil {
-		return "", err
-	}
-	return token, nil
-}
-
+// BootstrapWithToken writes the initial identity state: the built-in roles
+// plus a root user, bound to admin on every vault, with the given token.
 func BootstrapWithToken(ctx context.Context, store Store, rootUser, token string) error {
 	if err := ValidateTokenFormat(token); err != nil {
 		return err
@@ -177,6 +172,7 @@ func BootstrapWithToken(ctx context.Context, store Store, rootUser, token string
 	st := &State{
 		Version: 1,
 		Users:   map[string]User{rootUser: {TokenHash: hashToken(token), CreatedAt: time.Now().UTC()}},
+		Roles:   []string{RoleAdmin, RoleWriter, RoleReader},
 		// The built-in roles. Only used here: after bootstrap the stored
 		// state is the source of truth, change roles with add-permissions.
 		Policies: [][]string{
@@ -234,8 +230,14 @@ func (a *Authorizer) refreshLocked(ctx context.Context) error {
 	if err := json.Unmarshal(data, st); err != nil {
 		return fmt.Errorf("Corrupt identity state: %w", err)
 	}
+	if st.Version != 1 {
+		return fmt.Errorf("Unsupported identity state version %d (update goldilocks on this node)", st.Version)
+	}
 	if st.Users == nil {
 		st.Users = map[string]User{}
+	}
+	if st.Roles == nil { // saved before roles were stored explicitly
+		st.Roles = []string{RoleAdmin, RoleWriter, RoleReader}
 	}
 	enf, err := newEnforcer(st)
 	if err != nil {
@@ -344,13 +346,13 @@ func (a *Authorizer) AddUser(ctx context.Context, name, role, scope string) (str
 		if _, exists := st.Users[name]; exists {
 			return fmt.Errorf("User '%s' already exists; use add-role to give them another role", name)
 		}
-		if isRole(e, st, name) {
+		if isRole(st, name) {
 			return fmt.Errorf("'%s' is a role name and cannot be used as a user name", name)
 		}
-		if !isRole(e, st, role) {
+		if !isRole(st, role) {
 			return unknownRole(role)
 		}
-		t, err := generateAuthToken()
+		t, err := NewToken()
 		if err != nil {
 			return err
 		}
@@ -375,7 +377,7 @@ func (a *Authorizer) AddRole(ctx context.Context, name, role, scope string) erro
 		if _, exists := st.Users[name]; !exists {
 			return fmt.Errorf("User '%s' does not exist; create them with add-user", name)
 		}
-		if !isRole(e, st, role) {
+		if !isRole(st, role) {
 			return unknownRole(role)
 		}
 		// Ask first: Casbin's Add* also returns true when the rule already exists.
@@ -468,7 +470,7 @@ func (a *Authorizer) ChangePermissions(ctx context.Context, subject string, perm
 	var changed int
 	err = a.mutate(ctx, func(st *State, e *casbin.Enforcer) error {
 		changed = 0
-		if _, user := st.Users[subject]; grant && !user && !isRole(e, st, subject) {
+		if _, user := st.Users[subject]; grant && !user && !isRole(st, subject) {
 			return fmt.Errorf("'%s' is neither a user nor a role", subject)
 		}
 		for _, r := range rules {
@@ -515,6 +517,37 @@ func (a *Authorizer) Describe(ctx context.Context, user string) (string, error) 
 	}
 	return fmt.Sprintf("User: %s\nRoles: %s\nDirect permissions: %s\n",
 		user, describeBindings(a.enf, user), strings.Join(direct, ", ")), nil
+}
+
+// ListRoles describes every role and the permissions it grants.
+func (a *Authorizer) ListRoles(ctx context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.refreshLocked(ctx); err != nil {
+		return "", err
+	}
+	roles := append([]string(nil), a.state.Roles...)
+	sort.Strings(roles)
+
+	var b strings.Builder
+	b.WriteString("Each permission is vault:action; '*' means every vault or every action.\n\n")
+	for _, role := range roles {
+		b.WriteString(role + "\n")
+		rules, _ := a.enf.GetFilteredPolicy(0, role)
+		if len(rules) == 0 {
+			b.WriteString("  (no permissions)\n")
+			continue
+		}
+		perms := make([]string, 0, len(rules))
+		for _, p := range rules {
+			perms = append(perms, p[1]+":"+p[2])
+		}
+		sort.Strings(perms)
+		for _, p := range perms {
+			fmt.Fprintf(&b, "  %s\n", p)
+		}
+	}
+	return b.String(), nil
 }
 
 // parsePermissions turns "vault:action" strings, e.g. "payments:get" or
